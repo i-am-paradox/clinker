@@ -6,7 +6,7 @@
 #
 #   - the `enterprise` group splices a `fraud_check` screening composition in
 #     after `normalize` and raises `risk.threshold`;
-#   - the `globex` channel locks `risk.threshold` channel-wide with `fixed:`
+#   - the `globex` channel locks `risk.threshold` channel-wide with `fixed: true`
 #     and re-shapes the `amount` source column via a `patch_schema` op;
 #   - the `initech` channel bypasses `normalize` (its feed is already
 #     canonical), so its output keeps the raw lowercase order ids.

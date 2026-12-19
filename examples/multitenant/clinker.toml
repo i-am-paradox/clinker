@@ -1,20 +1,33 @@
 # Workspace layout for the channel/group multi-tenant overlay system.
 #
 # A single base pipeline under pipeline/ is customized per tenant without
-# copying the YAML. The [channel] and [group] tables below tell the CLI where
-# to find per-tenant channel folders and reusable group overlays.
+# copying the YAML. The [catalog.*], [channel], and [group] tables below tell
+# the CLI the admitted logical identities and where to find per-tenant channel
+# folders and reusable group overlays.
 #
 #   clinker channels resolve pipeline/order_fulfillment.yaml --channel globex --base-dir .
 #   clinker run pipeline/order_fulfillment.yaml --group enterprise --base-dir .
 #   clinker channels lint --base-dir .
 #
 # Run every command from this directory (the workspace root) and pass
-# --base-dir . so the channel/group roots and relative paths resolve here.
+# --base-dir . so the catalog, channel/group roots, and relative paths resolve here.
 # See README.md for the full command list.
 
+[catalog.pipelines]
+order_fulfillment = "pipeline/order_fulfillment.yaml"
+
+[catalog.compositions]
+fraud_check = "composition/fraud_check.comp.yaml"
+risk_score = "composition/risk_score.comp.yaml"
+
+[catalog.channels]
+globex = "channel/globex"
+initech = "channel/initech"
+
 [channel]
-# Per-tenant folders live under channel/<tenant>/. Each folder name IS the
-# channel id; a flat scheme (one folder per tenant) suits this small workspace.
+# Per-tenant folders live under channel/<tenant>/. Each folder is cataloged
+# under [catalog.channels] and holds a channel.cfg.yaml manifest plus per-target
+# overlays.
 root = "channel"
 shard = "none"
 

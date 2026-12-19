@@ -17,11 +17,12 @@
 
 group:
   name: enterprise
+  targets: { pipelines: [order_fulfillment] }
   match: 'tier == "enterprise"'
   priority: 20
 
 config:
-  risk.threshold: 0.8
+  risk.threshold: { value: 0.8 }
 
 overrides:
   - op: add
