@@ -1,19 +1,18 @@
-# Per-target overlay: globex's customization of the order_fulfillment pipeline.
+# Per-target overlay: globex's customization of the `order_fulfillment` pipeline.
 # This is the highest-precedence layer in the 4-layer clobber
 # (pipeline-default < group < channel-wide < channel-per-target) — but a
-# lower layer can still pin a value against it with `fixed:`.
+# lower layer can still pin a value against it with `fixed: true`.
 #
-#   - `channel.target:` is authoritative; the `.channel.yaml` filename suffix is
-#     optional documentation.
-#   - `config:` asks for `risk.threshold: 0.95`, and loses: the channel-wide
-#     manifest locked the key at 0.9 with `fixed:`, so the resolved value stays
-#     0.9 (`channels resolve` shows it as `[ChannelWide] (fixed)`). The lock is
-#     visible in the output too: order ord-1006 (1850 + 25 fee = 1875) clears
-#     the 0.9 * 2000 = 1800 cut and is written `high_value = true`; had the
-#     0.95 (cut 1900) won, it would not.
+#   - `channel.target:` names the cataloged pipeline id; the `.channel.yaml`
+#     filename suffix is optional documentation.
+#   - `risk.threshold` is intentionally omitted here because `channel.cfg.yaml`
+#     locked it at 0.9 with `fixed: true`; adding a higher-layer candidate (such
+#     as 0.95) fails validation with E103. The lock is visible in the output too:
+#     order ord-1006 (1850 + 25 fee = 1875) clears the 0.9 * 2000 = 1800 cut and
+#     is written `high_value = true`; under 0.95 (cut 1900) it would not.
 #   - `overrides:` re-shapes the `amount` source column with a `patch_schema`
-#     op (a `modify` leaf sets a subset of the column's attributes, keeping
-#     the rest). Trace which layer set it with
+#     op (a modify leaf sets a subset of the column's attributes, keeping the
+#     rest). Trace which layer set it with
 #     `explain --field orders.amount.scale --channel globex`.
 #
 # globex is labelled `tier: enterprise` (see channel.cfg.yaml), so the
@@ -22,10 +21,7 @@
 # as 25 (0 + the handling fee), where the base pipeline writes it unchanged.
 
 channel:
-  target: ../../pipeline/order_fulfillment.yaml
-
-config:
-  risk.threshold: 0.95
+  target: order_fulfillment
 
 overrides:
   - op: patch_schema

@@ -8,7 +8,7 @@ YAML.
 
 ```
 multitenant/
-  clinker.toml                 # declares the channel/ and group/ roots
+  clinker.toml                 # declares the [catalog.*], [channel], and [group] roots
   pipeline/
     order_fulfillment.yaml     # base pipeline (the pipeline-default layer)
     orders.csv                 # sample input, colocated with the pipeline
@@ -19,7 +19,7 @@ multitenant/
     enterprise.group.yaml      # selector-derived group; injects fraud_check
   channel/
     globex/                    # an enterprise tenant
-      channel.cfg.yaml         # labels + a channel-wide `fixed:` lock
+      channel.cfg.yaml         # targets, labels, and a channel-wide `fixed: true` lock
       order_fulfillment.channel.yaml   # per-target overlay (+ patch_schema)
     initech/                   # a standard-tier tenant
       channel.cfg.yaml
@@ -37,30 +37,34 @@ pipeline-default  <  group(s) by priority  <  channel-wide  <  channel-per-targe
 ```
 
 Each layer carries two surfaces: a value clobber (`config:` / `vars:` /
-`fixed:`) and an ordered structural op list (`overrides:`).
+`resources:`, with optional `fixed: true` per leaf) and an ordered structural
+op list (`overrides:`).
 
 ## What this example demonstrates
 
 - **A group that injects a composition.** `group/enterprise.group.yaml` splices
   the `fraud_check` composition into the plan via `overrides: [{op: add,
-  composition: ...}]`, and raises `risk.threshold` to `0.8`. Its `match:`
-  selector (`tier == "enterprise"`) auto-applies it to any channel labelled
-  `tier: enterprise`. `channels resolve` lists the injected node; `channels
-  lint` compiles it.
+  composition: ...}]`, and raises `risk.threshold` to `{ value: 0.8 }`. Its
+  `match:` selector (`tier == "enterprise"`) auto-applies it to any channel
+  labelled `tier: enterprise` whose targets include `order_fulfillment`.
+  `channels resolve` lists the injected node; `channels lint` compiles it.
 - **Config knobs that change output, not just provenance.** Both compositions
   read their knobs in CXL (`$config.threshold`, `$config.sensitivity`), and the
   planner constant-folds the resolved per-tenant value into the compiled body.
   With `risk.threshold` at 0.5 the base pipeline marks orders `high_value` from
   1000 upward (`threshold * 2000`); each overlay layer moves that cut, so every
   variant below writes a different `high_value` column.
-- **A `fixed:` lock that beats a higher layer.**
-  `channel/globex/channel.cfg.yaml` locks `risk.threshold` at `0.9`
-  channel-wide, so the per-target overlay's `0.95` — normally the winning
-  layer — is ignored. `channels resolve --channel globex` marks the value
-  `(fixed)`, and `explain --field risk.threshold --channel globex` shows the
-  `0.95` as shadowed. The lock shows up in the data too: order `ord-1006`
-  (1850 + 25 fee = 1875) clears the 0.9 cut of 1800 but would miss the 0.95
-  cut of 1900.
+- **A `fixed: true` lock.**
+  `channel/globex/channel.cfg.yaml` locks `risk.threshold` at `{ value: 0.9,
+  fixed: true }` channel-wide, preventing any higher layer (such as a per-target
+  overlay) from overriding it (attempting to override a fixed lower value is
+  rejected with `E103`). `channels resolve --channel globex` marks the value
+  `[ChannelWide] (fixed)`, and `explain --field risk.threshold --channel globex`
+  shows `[WON] ChannelWide → 0.9` with `Group #0 (priority 20)` (`0.8`) and
+  `PipelineDefault` (`0.5`) shadowed. The threshold shows up in the data too:
+  order `ord-1006` (1850 + 25 fee = 1875) clears the 0.9 cut of 1800, while
+  `ord-1007` (1700 + 25 = 1725) clears the enterprise group's 0.8 cut (1600) but
+  misses globex's 0.9 cut (1800).
 - **A `patch_schema` op.** globex's per-target overlay re-shapes the `amount`
   source column with a `modify` leaf (`amount: { scale: 2 }`). Trace which
   layer set the attribute with
@@ -103,7 +107,7 @@ clinker run pipeline/order_fulfillment.yaml --channel initech --base-dir .
 clinker run pipeline/order_fulfillment.yaml --group enterprise --base-dir .
 
 # Trace one field's provenance across the overlay layers. For globex the
-# per-target 0.95 is listed as shadowed by the channel-wide `fixed:` 0.9.
+# channel-wide `fixed: true` 0.9 wins and shadows enterprise (0.8) and base (0.5).
 clinker explain pipeline/order_fulfillment.yaml --field risk.threshold --channel globex --base-dir .
 
 # Trace a patched schema attribute to the layer that set it.
