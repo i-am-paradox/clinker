@@ -41,9 +41,13 @@
 //!
 //! ## Pass-through columns
 //!
-//! Upstream rows may carry additional columns beyond the declared
-//! port schema. These extras pass through the composition on the same row. On
-//! name collision between a pass-through column and a body-created column, the
+//! A call behaves as its body written inline at the call site. Upstream rows
+//! may carry additional columns beyond the declared port schema; the body
+//! binds against the upstream row itself, so those extras reach every body
+//! node in the upstream's position and pass through on the same row. The
+//! port schema is the body's vocabulary: a body node that names an upstream
+//! column the port does not declare is refused at bind time (E169). On name
+//! collision between a pass-through column and a body-created column, the
 //! body wins (warning W101). If the composition should narrow its output, add
 //! an explicit projection node inside the body.
 //!
@@ -180,7 +184,9 @@ pub struct ScopedVarsSchema {
 ///
 /// `schema` is the **minimum-required** column set: rows flowing through
 /// the port must carry at least these columns, but may carry extras
-/// (pass-through). `None` means accept-any — the port has no declared shape.
+/// (pass-through). It is also the body's vocabulary: the only upstream
+/// columns a body node may name (E169). `None` means accept-any — the port
+/// has no declared shape and the body names no upstream column.
 ///
 /// The schema carries typed column declarations as a [`Column`] list — the
 /// same `[{name, type}]` shape a single-record `SourceBody` schema uses. Types
@@ -189,6 +195,9 @@ pub struct ScopedVarsSchema {
 pub struct PortDecl {
     /// Minimum-required typed columns. `None` = accept any row shape.
     pub schema: Option<Vec<Column>>,
+    /// 1-based line of this port's `schema:` block (or the port key when it
+    /// has no `schema:`) inside the owning `.comp.yaml` file.
+    pub schema_line: Option<u32>,
     pub description: Option<String>,
     pub required: bool,
 }
@@ -609,7 +618,7 @@ pub fn scan_workspace_signatures(
             return Err(diagnostics);
         }
 
-        let yaml = match std::fs::read_to_string(path) {
+        let yaml = match crate::yaml::read_bounded_to_string(path) {
             Ok(s) => s,
             Err(io_err) => {
                 diagnostics.push(io_error_diagnostic(path, &io_err));
@@ -678,7 +687,8 @@ pub fn validate_signatures(table: &CompositionSymbolTable) -> Vec<Diagnostic> {
                         ),
                         LabeledSpan::new(decl.span, Some("declared here".to_string())),
                     )
-                    .with_help("remove `required: true` if the default is the fallback, or drop the default if the value must always be supplied by the caller"),
+                    .with_help("remove `required: true` if the default is the fallback, or drop the default if the value must always be supplied by the caller")
+                    .with_source_file(&signature.source_path),
                 );
             }
         }
@@ -686,14 +696,20 @@ pub fn validate_signatures(table: &CompositionSymbolTable) -> Vec<Diagnostic> {
         // call-site binding cannot verify shape in its absence.
         for (port_name, decl) in &signature.inputs {
             if !decl.required && decl.schema.is_none() {
-                out.push(Diagnostic::warning(
-                    "W102",
-                    format!(
-                        "input port `{}` in composition `{}` is optional and has no declared schema — call sites cannot verify shape",
-                        port_name, signature.name
-                    ),
-                    LabeledSpan::new(Span::point(synthetic, 0), Some("consider `required: true` or adding a `schema:` block".to_string())),
-                ));
+                out.push(
+                    Diagnostic::warning(
+                        "W102",
+                        format!(
+                            "input port `{}` in composition `{}` is optional and has no declared schema — call sites cannot verify shape",
+                            port_name, signature.name
+                        ),
+                        LabeledSpan::new(
+                            Span::point(synthetic, 0),
+                            Some("consider `required: true` or adding a `schema:` block".to_string()),
+                        ),
+                    )
+                    .with_source_file(&signature.source_path),
+                );
             }
         }
     }
@@ -750,4 +766,5 @@ fn parse_error_diagnostic(file_id: FileId, path: &Path, err: &YamlError) -> Diag
         ),
         LabeledSpan::new(Span::point(file_id, 0), None),
     )
+    .with_source_file(path)
 }

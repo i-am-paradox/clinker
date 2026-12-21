@@ -86,6 +86,46 @@ unresolved debt remains visible at run teardown. Cleanup still runs when the
 run is cancelled. The [memory contract](memory-arbitration.md#prepared-output-telemetry)
 documents the fixed lifecycle counters and their limits.
 
+## Retained output-attempt inventory
+
+Output-attempt admission holds the `.clinker-attempts/.admission.lock` mutex
+in canonical destination-root order across inventory, eligible cleanup, limit
+checks, and creation of every owned root. Manifest replacement, artifact
+promotion/removal, and metadata-last cleanup share those mutexes. Publication
+keeps its `live.lock` ownership while releasing the inventory mutex before the
+durable-complete inspection boundary, then reacquires it for final cleanup.
+
+Ordinary writer I/O, hashing, and local-to-destination copying do not hold
+inventory mutexes. Intent is durable before a new artifact can appear; removal
+and replacement occur under the mutex. Admission continues to charge the larger
+of each execution's physical bytes across all roots and its admitted
+reservation. It never treats a live lock as permission to omit physical bytes
+or skip malformed ownership metadata.
+
+Standalone cleanup tries the inventory mutex without waiting. A contended
+root is kept for a later invocation, with operational debt in the bounded query
+API. Admission's own cleanup reuses the mutexes it already holds. Cleanup takes
+the root inventory mutex before trying an attempt's liveness lock; it never
+waits for a live writer while holding the root mutex. Attempts hold liveness
+locks for their lifetime and take inventory mutexes only for ownership
+transitions, so pipeline execution stays concurrent.
+
+## Aggregate spill failures
+
+A hash Aggregate borrows its resident group keys and states while sorting and
+writing a spill run. It clears the table, its value-heap tally and its flat
+lineage only after the writer finishes and the committed file passes disk-cap
+accounting. A failed open, write or final flush retains the accepted groups;
+the unfinished temporary file is removed by its owner. Both folded and buffered
+group states follow this ordering, with raw and LZ4 spill encoding.
+
+The materialized walk and streaming Aggregate worker share one exhaustive
+classification of add-record errors. Only expression failures, invalid group
+keys and oversized input rows may be dead-lettered under `continue`. Storage,
+ordering and engine-state failures abort the run. Spill I/O retains its storage
+classification, including disk-full errors from the LZ4 final flush, so the CLI
+returns exit `4` rather than reporting successful incomplete aggregates.
+
 ## How a file is staged
 
 When `storage.staging` is enabled and a source path matches a configured pattern, the source is copied to a local volume before the pipeline reads it. Each matched source maps to a **stable, content-addressed** set of files directly under the staging `dir`, deterministic across runs of the same source:

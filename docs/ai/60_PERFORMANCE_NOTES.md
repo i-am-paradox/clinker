@@ -70,19 +70,14 @@ distortion checks above. Phase 5 / PERF-07 owns the repair and evidence. See
 
 `CompiledPlan` currently retains an `ExecutionPlanDag`, bound composition
 bodies, statistics, provenance, hashes, and resolved schemas, and public
-executor methods accept `&CompiledPlan`. The main run entry point nevertheless
-passes `plan.config()` into the shared execution path and recompiles before
-dispatch. A borrowed plan survives the call, but that is not sequential
-no-recompile reuse.
+executor methods accept `&CompiledPlan` and execute those stored artifacts
+directly without recompiling (D-01, D-02, D-05, D-06), supporting sequential
+in-process reuse.
 
-D-01 through D-11 lock the supplied compiled artifacts as the future
-authoritative runtime input, permit only an enumerated runtime envelope to
-refresh, and assign direct execution plus sequential in-process reuse to
-Phase 5 / PERF-01. No versioned persistent compiled-plan cache, semantic input
-fingerprint, pre-effect lookup, integrity envelope, or source-map refresh path
-exists today. Persistent caching remains deferred until direct stored-plan
-execution is correct; missing, stale, incompatible, or corrupt entries must
-eventually safe-miss rather than execute.
+No versioned persistent compiled-plan cache, pre-effect lookup, integrity
+envelope, or source-map refresh path exists yet (D-07 through D-11 remain
+deferred to Phase 5 / PERF-01). Missing, stale, incompatible, or corrupt
+persistent entries must eventually safe-miss rather than execute.
 
 The in-memory CXL, benchmark-data, staging, and window caches described below
 are current local caches. None is evidence that the D-01 through D-11
@@ -136,7 +131,7 @@ Primary source evidence used:
 
 1. **Area/module:** `clinker-exec::pipeline::memory`, `executor::node_buffer`, `pipeline::spill`.
 2. **Why performance-sensitive:** A single `MemoryArbitrator` governs spill/abort decisions across Aggregate, sort, grace-hash, sort-merge join, IEJoin, and inter-stage `node_buffers`. `should_spill` is the shared poll point.
-3. **Existing optimization choices:** Consumer bytes are mirrored through atomics; pause fast path is lock-free; consumer registry reads use `ArcSwap<Vec<_>>` snapshots; rare register/unregister operations clone-and-swap. Node buffers can be memory, spilled, or mixed, and spilled drains stream from disk; buffer drains are metered and admission is gated under pressure. Shared slots declare O(1) per-key reader counts when published; the single-reader path removes directly, while multi-reader dispatch holds one original plus at most one reservation-backed clone rather than pre-forking N copies. Paused producers are un-paused by the resume controller once usage drops below the `resume_threshold` fraction of the limit (default `DEFAULT_RESUME_THRESHOLD` in `clinker-plan::config::utils`, configurable as `pipeline.memory.resume_threshold`). Spill files use a JSON schema header plus postcard frames, optional LZ4, document-context interning, and a max frame-size cap before allocation; one spill-disk-cap accounting path covers aggregate, sort, sort-merge, and grace-hash spill writers. Wide multi-run spill merges use a loser-tree with a bounded k-way fan-in, cascading into multiple passes instead of opening every run at once.
+3. **Existing optimization choices:** Consumer bytes are mirrored through atomics; pause fast path is lock-free; consumer registry reads use `ArcSwap<Vec<_>>` snapshots; rare register/unregister operations clone-and-swap. RSS backstop sampling in `MemoryArbitrator` is throttled on poll ticks (always sampling on the first poll, when charged bytes exceed the soft limit, or every 64th poll) and reads `/proc/self/statm` into a stack buffer using a cached `sysconf(_SC_PAGESIZE)`. Node buffers can be memory, spilled, or mixed, and spilled drains stream from disk; buffer drains are metered and admission is gated under pressure. Shared slots declare O(1) per-key reader counts when published; the single-reader path removes directly, while multi-reader dispatch holds one original plus at most one reservation-backed clone rather than pre-forking N copies. Paused producers are un-paused by the resume controller once usage drops below the `resume_threshold` fraction of the limit (default `DEFAULT_RESUME_THRESHOLD` in `clinker-plan::config::utils`, configurable as `pipeline.memory.resume_threshold`). Spill files use a JSON schema header plus postcard frames, optional LZ4, document-context interning, and a max frame-size cap before allocation; one spill-disk-cap accounting path covers aggregate, sort, sort-merge, and grace-hash spill writers, with `record_spill_bytes` recording post-compression sizes and `try_reserve_spill_bytes` available when a writer knows the byte count before writing. Wide multi-run spill merges use a loser-tree with a bounded k-way fan-in, cascading into multiple passes instead of opening every run at once.
 4. **Avoid:** Do not add locks to arbitration hot reads, clone spill-backed buffers for fan-out, remove spill frame caps, let each operator create its own independent memory budget, or bypass the shared spill-disk-cap accounting when adding a new spill writer.
 5. **Benchmarks/tests available:** `cargo bench -p clinker-exec --bench arbitration_poll`, `arena`, `spill_compression`; `cargo bench -p clinker-exec --bench pipeline -- e2e_direct_fan_out` compares one, two, and three direct materialized readers; spill/memory tests such as `memory_backpressure.rs`, `storage_spill_dir.rs`, `route_fanout_soft_spill.rs`, `post_aggregate_window_spilled.rs`; `cargo bench -p clinker-exec --features test-utils --bench sort -- sort_buffer` times a field-ordered sort buffer resident (`sort_buffer_in_memory`) and spilled then merged (`sort_buffer_spilled`, built only with `test-utils`).
 6. **Confidence:** High.
@@ -150,7 +145,7 @@ Primary source evidence used:
 4. **Avoid:** Do not look a sort field up by name inside a comparator or a per-record key encoder, and do not resolve positions per row, per partition or per group. Do not let a sort buffer spill rows of other columns.
 5. **Benchmarks/tests available:** `cargo bench -p clinker-exec --features test-utils --bench sort`: `sort_buffer_in_memory`, `sort_buffer_sort_only` (the sort alone, without the push and the drop), `sort_buffer_spilled` (built only with `test-utils`), the cardinality sweep (`card_64`, `card_1000` and `card_16000` in the first two groups), and the window partition groups (`sort_single_field`, `sort_multi_field`, `sort_with_nulls`, `sort_presorted`, `sort_reverse`), and `sort_key_encode` (the group-key encoder alone over 100,000 records: `str16`, `int`, `mixed3`, and `mixed3_other_handle`, where every record after the first is behind another schema handle). Equivalence tests `resolved_comparator_agrees_with_the_by_name_comparator`, `sort_key_encoder_agrees_with_the_by_name_encoder`, `window_partition_sort_matches_the_by_name_order`, the in-memory-against-spilled property `sort_output_is_identical_in_memory_and_spilled`, and the fast-path counter tests `an_authored_sort_compares_every_row_by_position`, `a_streaming_aggregate_encodes_every_group_key_by_position` and `an_aggregate_spill_encodes_every_group_key_by_position`.
 6. **Confidence:** High.
-7. **Evidence:** `crates/clinker-exec/src/pipeline/sort_key.rs:161`, `:244`, `:274`, `:292`, `:575`, `:605`, `:1291`, `:1348`, `:1592`; `crates/clinker-exec/src/aggregation/mod.rs:1315`; `crates/clinker-exec/src/aggregation/hash.rs:1406`, `:2610`; `crates/clinker-exec/src/executor/tests/aggregation.rs:415`; `crates/clinker-exec/src/pipeline/sort_buffer.rs:117`, `:229`, `:286`, `:316`, `:744`; `crates/clinker-exec/src/pipeline/spill_merge.rs:303`; `crates/clinker-exec/src/pipeline/sort.rs:28`, `:38`, `:379`; `crates/clinker-exec/src/executor/dispatch.rs:4442`; `crates/clinker-exec/src/executor/reshape_dispatch.rs:457`; `crates/clinker-exec/src/executor/cull_dispatch.rs:433`; `crates/clinker-exec/src/executor/tests/sort_fast_path.rs:75`; `crates/clinker-exec/benches/sort.rs:76`, `:365`, `:383`, `:431`, `:475`, `:534`, `:576`.
+7. **Evidence:** `crates/clinker-exec/src/pipeline/sort_key.rs:161`, `:244`, `:274`, `:292`, `:575`, `:605`, `:1291`, `:1348`, `:1592`; `crates/clinker-exec/src/aggregation/mod.rs:1315`; `crates/clinker-exec/src/aggregation/hash.rs:1406`, `:2610`; `crates/clinker-exec/src/executor/tests/aggregation.rs:415`; `crates/clinker-exec/src/pipeline/sort_buffer.rs:117`, `:229`, `:286`, `:316`, `:744`; `crates/clinker-exec/src/pipeline/spill_merge.rs:303`; `crates/clinker-exec/src/pipeline/sort.rs:28`, `:38`, `:379`; `crates/clinker-exec/src/executor/dispatch/fused.rs:376`; `crates/clinker-exec/src/executor/reshape_dispatch.rs:457`; `crates/clinker-exec/src/executor/cull_dispatch.rs:433`; `crates/clinker-exec/src/executor/tests/sort_fast_path.rs:75`; `crates/clinker-exec/benches/sort.rs:76`, `:365`, `:383`, `:431`, `:475`, `:534`, `:576`.
 
 Measured once, on 2026-10-08, on an AMD Ryzen 9 7950X3D: a dated observation on this machine, not a baseline. One interleaved session compared the column-position comparator with the by-name one it replaced, both binaries built beforehand, in three blocks of reference, change, change, reference, pinned with `taskset -c 8-15` (eight cores sharing one 32 MiB L3; governor `powersave`). Free memory was 9–11 GiB of 61 GiB, with 12–13 GiB of 19 GiB swap in use. The session's noise floor was 9.84%, the largest reference-against-reference difference in any block. All 78 IDs were faster, with all six ratios beyond the floor; none was slower. Median time ratios, new to old:
 
@@ -169,11 +164,11 @@ The group-key encoder was measured once, on 2026-10-09, on the same machine and 
 
 1. **Area/module:** `clinker-exec::pipeline::{combine,grace_hash,iejoin}` and `executor::combine_dispatch`.
 2. **Why performance-sensitive:** Combine materializes build-side records, hashes or range-joins against probe-side records, can spill, and has dedicated Criterion targets and test guards.
-3. **Existing optimization choices:** Build-side hash table is immutable after construction and index-separated; hash keys are canonicalized; probe accepts pre-extracted keys so callers can reuse a `Vec<Value>` buffer, documented as eliminating one per-row heap allocation at 100K driver rows. IEJoin implements the VLDB Union Arrays variant with coarse bit-array skipping to avoid nested-loop blow-up, and the block-band variant (`pipeline/iejoin/block.rs`) bounds both the input and output axes so pure-range joins stay within the memory budget via spill-backed blocks. The external sort-merge join sorts each side with multi-run external sort and merges runs through the bounded loser-tree cascade. Match-collect has a cap of 10,000 matches per driver.
+3. **Existing optimization choices:** Build-side hash table is immutable after construction and index-separated; hash keys are canonicalized; probe accepts pre-extracted keys so callers can reuse a `Vec<Value>` buffer, documented as eliminating one per-row heap allocation at 100K driver rows. IEJoin implements the VLDB Union Arrays variant with coarse bit-array skipping to avoid nested-loop blow-up, and the block-band variant (`pipeline/iejoin/block/`) bounds both the input and output axes so pure-range joins stay within the memory budget via spill-backed blocks. The external sort-merge join sorts each side with multi-run external sort and merges runs through the bounded loser-tree cascade. Match-collect has a cap of 10,000 matches per driver.
 4. **Avoid:** Do not replace IEJoin with nested loops, remove NULL short-circuits, allocate probe key vectors per driver row, skip full-key collision verification, or change collect caps without combine benches and tests.
 5. **Benchmarks/tests available:** `cargo bench -p clinker-exec --bench combine`, `combine_grace_hash`, `combine_iejoin`, `combine_nary_3input`; `crates/clinker-exec/tests/combine_test.rs` includes bench-scaffold and strategy/correctness gates.
 6. **Confidence:** High.
-7. **Evidence:** `crates/clinker-exec/src/pipeline/combine.rs:13`, `:44`, `:675`, `:715`; `crates/clinker-exec/src/pipeline/grace_hash/probe.rs:1`, `:59`, `:83`; `crates/clinker-exec/src/pipeline/iejoin.rs:1`, `:33`, `:69`, `:82`; `crates/clinker-exec/src/pipeline/iejoin/block.rs`; `crates/clinker-exec/src/pipeline/sort_merge_join.rs`; `crates/clinker-exec/tests/combine_test.rs:44`, `:4531`.
+7. **Evidence:** `crates/clinker-exec/src/pipeline/combine.rs:13`, `:44`, `:675`, `:715`; `crates/clinker-exec/src/pipeline/grace_hash/probe.rs:1`, `:59`, `:83`; `crates/clinker-exec/src/pipeline/iejoin.rs:1`, `:33`, `:69`, `:82`; `crates/clinker-exec/src/pipeline/iejoin/block/`; `crates/clinker-exec/src/pipeline/sort_merge_join.rs`; `crates/clinker-exec/tests/combine_test.rs:44`, `:4531`.
 
 ### Hash Aggregation And Window Runtime
 
@@ -228,7 +223,7 @@ Median time ratios, stored-hash table to previous map, from one interleaved sess
 4. **Avoid:** Do not add an async runtime to the executor path, unbound channels, materialize full streaming outputs, or remove drain-on-fatal behavior that prevents bounded send deadlock.
 5. **Benchmarks/tests available:** `cargo bench -p clinker-exec --bench parallel`, `pipeline`; tests `streaming_output.rs`, `streaming_ingest_fixes.rs`, `transform_stream_fusion.rs`, `merge_interleave.rs`.
 6. **Confidence:** High for resource sensitivity and back-pressure; medium for CPU hotness.
-7. **Evidence:** `crates/clinker-exec/src/executor/mod.rs:283`, `:779`, `:1284`, `:1300`; `crates/clinker-exec/src/executor/streaming.rs:28`, `:239`, `:307`; `crates/clinker-exec/src/executor/dispatch.rs:840`, `:879`, `:896`, `:925`.
+7. **Evidence:** `crates/clinker-exec/src/executor/mod.rs:283`, `:779`, `:1284`, `:1300`; `crates/clinker-exec/src/executor/streaming.rs:28`, `:239`, `:307`; `crates/clinker-exec/src/executor/dispatch/`.
 
 ### Format Readers, Writers, And Resource Loading
 
@@ -313,11 +308,13 @@ Benchmark pipeline configs live under `benches/pipelines/` and cover scale, real
 
 Unsafe code found during this inspection:
 
-- `clinker-record::FieldStr` uses a private union, raw `Arc`/`Box` pointer round-trips, unchecked UTF-8, and unsafe `Send`/`Sync` impls to preserve the 24-byte string layout. This is performance/memory motivated and heavily documented.
-- `clinker-bench-support::alloc::AccountingAlloc` uses unsafe `GlobalAlloc` forwarding for benchmark allocation accounting.
-- `clinker-bench-support` generators use `from_utf8_unchecked` for deterministic generated bytes.
-- Platform memory/stat code uses FFI/syscalls for RSS and process stats.
-- Some unsafe calls are test-only environment-variable mutations required by Rust 2024; these are not performance optimizations.
+- `clinker-record::field_str::FieldStr` uses a private union, raw `Arc`/`Box` pointer round-trips, unchecked UTF-8, and unsafe `Send`/`Sync` impls to preserve the 24-byte string layout. This is performance/memory motivated and heavily documented.
+- `clinker-record::owned_storage` uses unsafe allocation/ownership helpers for governed backing storage.
+- `clinker-format::reserved` uses raw `std::alloc` buffers and unchecked UTF-8 over already-validated slices for finite reserved writer storage.
+- `clinker-exec` uses platform FFI/syscalls for RSS and process stats (`pipeline::memory`, `pipeline::sysstats`), handle closing (`executor::preparation`), and directory/rename/sync containment (`output::containment`).
+- `clinker-channel::discovery` and `clinker-plan::config::fs_type` use platform FFI/syscalls for filesystem identity and volume-type checks.
+- `clinker-bench-support::alloc::AccountingAlloc` uses unsafe `GlobalAlloc` forwarding for benchmark allocation accounting, and `clinker-bench-support` generators use `from_utf8_unchecked` for deterministic generated bytes.
+- Remaining unsafe `std::env::set_var` / `remove_var` calls are test- or benchmark-only (required by Rust 2024); `crates/clinker` has zero production `std::env::set_var` calls (`--env` passes `CLINKER_ENV` via `extra_vars`).
 
 Do not edit unsafe performance code without reading the local safety comments, size assertions, and relevant benches first.
 
@@ -325,6 +322,7 @@ Do not edit unsafe performance code without reading the local safety comments, s
 
 - This page did not run Criterion measurements; it documents available benchmark entry points and source-level performance assumptions.
 - Existing allocation measurements remain untrusted under D-21, and direct or
-  persistent compiled-plan reuse remains Phase 5 work under D-01 through D-11.
+  persistent compiled-plan caching (D-07 through D-11) remains Phase 5 work
+  (direct in-process execution under D-01, D-02, D-05, and D-06 has landed).
 - Existing docs under `docs/user` and `docs/engine` contain useful context, but source comments, manifests, benches, and tests were treated as primary evidence.
 - Future agents should profile before changing algorithms or memory models, especially in transform/CXL eval, record/value storage, combine joins, memory arbitration, spill, and format IO.

@@ -9,7 +9,7 @@ Purpose: Give a senior Rust engineer or AI coding agent a practical, source-back
 Primary evidence used for this pass:
 
 - Workspace and crate boundaries: `Cargo.toml`, `crates/*/Cargo.toml`, `docs/ai/20_CRATE_MAP.md`.
-- Planning and config: `crates/clinker-plan/src/lib.rs`, `crates/clinker-plan/src/config/pipeline.rs`, `crates/clinker-plan/src/config/pipeline_node.rs`, `crates/clinker-plan/src/config/sink.rs`, `crates/clinker-plan/src/resources/mod.rs`, `crates/clinker-plan/src/yaml.rs`, `crates/clinker-plan/src/plan/compiled.rs`, `crates/clinker-plan/src/plan/execution/consumer_registry.rs`, `crates/clinker-plan/src/plan/execution/scheduling.rs`.
+- Planning and config: `crates/clinker-plan/src/lib.rs`, `crates/clinker-plan/src/config/pipeline/`, `crates/clinker-plan/src/config/pipeline_node.rs`, `crates/clinker-plan/src/config/sink.rs`, `crates/clinker-plan/src/resources/mod.rs`, `crates/clinker-plan/src/yaml.rs`, `crates/clinker-plan/src/plan/compiled.rs`, `crates/clinker-plan/src/plan/execution/consumer_registry.rs`, `crates/clinker-plan/src/plan/execution/scheduling.rs`.
 - Runtime and IO: `crates/clinker-exec/src/executor/mod.rs`, `crates/clinker-exec/src/executor/params.rs`, `crates/clinker-exec/src/executor/source_stream.rs`, `crates/clinker-exec/src/executor/sink_dispatch.rs`, `crates/clinker-exec/src/executor/stream_event.rs`, `crates/clinker-exec/src/source/mod.rs`, `crates/clinker-exec/src/source/order_barrier.rs`, `crates/clinker-exec/src/pipeline/memory.rs`, `crates/clinker-exec/src/pipeline/shutdown.rs`, `crates/clinker-exec/src/telemetry.rs`, `crates/clinker-format/src/traits.rs`, `crates/clinker-net/src/otlp.rs`.
 - Data model and language: `crates/clinker-record/src/lib.rs`, `crates/clinker-record/src/record/mod.rs`, `crates/clinker-record/src/storage.rs`, `crates/clinker-record/src/value.rs`, `crates/cxl/src/lib.rs`.
 - Edge surfaces: `crates/clinker/src/main.rs`, `crates/clinker/src/lifecycle.rs`, `crates/clinker/src/observability.rs`, `crates/clinker-lineage/src/logical_identity.rs`, `crates/clinker-lineage/src/delivery.rs`, `crates/clinker-channel/src/lib.rs`, `crates/clinker-channel/src/discovery.rs`, `crates/clinker-channel/src/group.rs`, `crates/clinker-channel/src/resolve.rs`, `crates/clinker-schema/src/lib.rs`, `examples/pipelines/customer_etl.yaml`.
@@ -48,7 +48,7 @@ Verified facts:
 - **Channel/deployment layer:** `clinker-channel` owns catalog-backed channel target discovery, explicit group target sets, selector/forced-group admission, typed overlay resolution, dotted paths, and source staging copies. Every applied layer is canonicalized and contained beneath its admitted root; parsing and identity hashing consume one bounded buffer from the same open file. `CompiledPlan::channel_identity()` records the complete ordered pipeline/group/channel/per-target layer stack, not merely a channel name or one overlay hash.
 - **Schema workspace layer:** `clinker-schema` parses `.schema.yaml`, discovers schema files, builds `SchemaIndex`, and validates pipeline schema references.
 - **Lineage layer:** `clinker-lineage` walks a `CompiledPlan` to compute OpenLineage column-level lineage (DIRECT value derivation plus dataset-level INDIRECT influence, traced through composition bodies), owns canonical/catalog collection identity with standard subset and symlinks facets, and emits run events as NDJSON. External delivery has its own capped nonblocking queue, sink-owned worker, deadline, counters, and typed outcome; explicit `local_diagnostic_paths` remains a synchronous local-only compatibility mode.
-- **CLI layer:** `crates/clinker/src/main.rs` exposes `run`, `metrics`, `explain`, `channels`, `refactor`, and `config` commands through Clap and calls into plan/exec/channel/net/format/lineage code. At the observability edge it composes the admitted endpoint with plan-owned bounds before effects, owns one immutable `RunLifecycleFacts` source, and keeps OTLP and lineage workers and outcomes separate.
+- **CLI layer:** `crates/clinker/src/main.rs` exposes `run`, `guess`, `metrics`, `attempts`, `explain`, `channels`, `refactor`, and `config` commands through Clap and calls into plan/exec/channel/net/format/lineage code. At the observability edge it composes the admitted endpoint with plan-owned bounds before effects, owns one immutable `RunLifecycleFacts` source, and keeps OTLP and lineage workers and outcomes separate.
 - **Benchmark/test layer:** `clinker-bench-support` and `clinker-benchmarks` own generators, cached data, benchmark runners, and optional allocation instrumentation.
 
 ## Data Flow
@@ -69,7 +69,7 @@ Verified end-to-end shape:
 
 Important nuance:
 
-- Public executor APIs take `&CompiledPlan`, but `PipelineExecutor::run_plan_with_readers_writers` currently delegates through `plan.config()` into the shared run path, where the runtime performs the canonical compile path again in context before dispatch. When the supplied plan has CXL modules, the executor seeds that compile context from `plan.cxl_modules()`; admitted module source files are not reopened. Treat `CompiledPlan` as the public proof boundary, but inspect the current executor body before assuming the stored DAG is always consumed directly.
+- Public executor APIs take `&CompiledPlan`, and `PipelineExecutor::run_plan_with_readers_writers` executes the plan's stored `dag()`, `composition_bodies()`, `statistics()`, `dlq_layout()`, and `cxl_modules()` directly via `run_admitted_plan_with_readers_writers` without calling `PipelineConfig::compile` again. Admitted module source files are not reopened.
 
 ### Execution correctness authority map
 
@@ -123,27 +123,25 @@ encoding and allocation contract (AUTH-06) remains partial.
 
 ### Current execution path and locked target
 
-The current call path is explicit and non-conforming with the locked target:
+The current execution path consumes the supplied `CompiledPlan` directly:
 
 ```text
 PipelineConfig::compile -> CompiledPlan
                              |
 PipelineExecutor::run_plan_with_readers_writers(&CompiledPlan)
                              |
-                        plan.config()
+          run_admitted_plan_with_readers_writers
                              |
-       CompileContext + PipelineConfig::compile
+  stored plan.dag() / composition_bodies() / statistics() / dlq_layout()
                              |
-                 newly validated plan.dag()
-                             |
-                         dispatch
+                          dispatch
 ```
 
-The supplied `CompiledPlan` is the locked execution boundary, but direct
+The supplied `CompiledPlan` is the execution boundary: direct in-process
 execution of its stored DAG, composition bodies, schemas, compiled artifacts,
-and statistics has **not** landed. D-01 through D-11 assign that correction and
-sequential in-process reuse to Phase 5 / PERF-01; only an enumerated runtime
-envelope may refresh. See
+and statistics (with sequential reuse) has landed under D-01, D-02, D-05, and
+D-06. Persistent on-disk compiled-plan caching (D-07 through D-11) remains
+deferred to Phase 5 / PERF-01. See
 [stored-plan execution and cache identity](15_PRODUCTION_CONTRACTS.md#stored-plan-execution-and-cache-identity).
 
 ### Current terminal node
@@ -259,7 +257,7 @@ making a compatibility claim or changing a re-export:
 - `clinker_net::build_rest_source`.
 - `clinker_schema::{parse_schema, parse_schema_file, build_workspace_schema_index, validate_pipeline}`.
 - `clinker_lineage::{column_lineage, dataset_identity, run_events, LiveRunEmitter, write_ndjson}`.
-- CLI commands in `crates/clinker/src/main.rs`: `run`, `metrics collect`, `explain`, `channels`, `refactor`, and `config`.
+- CLI commands in `crates/clinker/src/main.rs`: `run`, `guess`, `metrics collect`, `attempts`, `explain`, `channels`, `refactor`, and `config`.
 
 ## Ownership And Lifetime Patterns
 
@@ -288,7 +286,7 @@ Verified facts:
 
 Current guidance:
 
-- `tokio` exists in workspace dependencies, but current core pipeline execution is non-async. Adding async transport or a Tokio-driven executor is an architectural change, not a local refactor.
+- Workspace dependencies carry no async runtime (`tokio` is absent); core pipeline execution and network transports are synchronous, and adding an async runtime requires architectural approval.
 
 ## Serialization, Configuration, And Resource Loading
 

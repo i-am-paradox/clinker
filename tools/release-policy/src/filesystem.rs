@@ -1049,7 +1049,7 @@ pub fn self_test(request: &SelfTestRequest) -> Result<String, GateError> {
     let workflow = read_regular(&request.workflow, "read filesystem CI workflow")?;
     let workflow = std::str::from_utf8(&workflow)
         .map_err(|_| policy("filesystem CI workflow is not UTF-8"))?;
-    let workflow: Value = serde_saphyr::from_str(workflow)
+    let workflow: Value = crate::yaml::from_str(workflow)
         .map_err(|_| policy("filesystem CI workflow YAML is malformed"))?;
     validate_workflow(&workflow)?;
 
@@ -2969,7 +2969,7 @@ fn validate_workflow(workflow: &Value) -> Result<(), GateError> {
         let Some(step) = step.as_object() else {
             return Err(policy("filesystem matrix step must be an object"));
         };
-        let upload_action = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a";
+        let upload_action = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9";
         if step
             .get("uses")
             .and_then(Value::as_str)

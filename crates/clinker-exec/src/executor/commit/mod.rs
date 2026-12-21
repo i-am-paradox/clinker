@@ -123,6 +123,13 @@ pub(crate) fn orchestrate(
         ctx.commit_step_path = CommitStepPath::FastPath;
         commit_correlation_buffers(ctx, current_dag)
     };
+    match &result {
+        Ok(()) => ctx.operator_signal_carry.close_converged(),
+        Err(err) if crate::executor::preparation::is_explicit_cancellation(err) => {
+            ctx.operator_signal_carry.close_interrupted();
+        }
+        Err(_) => ctx.operator_signal_carry.close_failed(),
+    }
     ctx.parked_generations.borrow_mut().release_all();
     #[cfg(test)]
     COMMIT_OBSERVATION.with(|observed| {
@@ -208,11 +215,15 @@ fn orchestrate_relaxed(
     let mut iteration_rows: Vec<detect::RetractRow> = initial_rows;
     loop {
         if iter >= cap {
-            panic!(
-                "cascading-retraction loop exceeded {cap} iterations; this is \
-                 a planner bug — each iteration must add at least one source \
-                 row to the trigger set, and source rows are bounded.",
-            );
+            return Err(PipelineError::Internal {
+                op: "correlation_commit",
+                node: String::new(),
+                detail: format!(
+                    "cascading-retraction loop exceeded {cap} iterations; \
+                     this is a planner bug — each iteration must add at least one source \
+                     row to the trigger set, and source rows are bounded."
+                ),
+            });
         }
         iter += 1;
         ctx.counters.retraction.iterations += 1;

@@ -16,10 +16,10 @@
 # where every other variant writes them uppercased.
 
 channel:
-  target: ../../pipeline/order_fulfillment.yaml
+  target: order_fulfillment
 
 config:
-  risk.threshold: 0.7
+  risk.threshold: { value: 0.7 }
 
 overrides:
   - op: bypass

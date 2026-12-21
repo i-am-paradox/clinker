@@ -187,9 +187,10 @@ pub(super) fn verify(repo_root: &Path) -> Result<(), GateError> {
 }
 
 fn verify_file(path: &Path) -> Result<(), GateError> {
-    let bytes = fs::read(path).map_err(|error| GateError::io("read workflow file", &error))?;
+    let bytes =
+        crate::limits::read_bounded(path, "read workflow file", crate::limits::MAX_INPUT_BYTES)?;
     let source = std::str::from_utf8(&bytes).map_err(|_| policy("workflow source is not UTF-8"))?;
-    let workflow: Workflow = serde_saphyr::from_str(source)
+    let workflow: Workflow = crate::yaml::from_str(source)
         .map_err(|error| policy(format!("workflow schema is invalid: {error}")))?;
     let name = file_name(path)?;
 
@@ -526,7 +527,7 @@ fn validate_ci_policy_jobs(jobs: &BTreeMap<String, Job>) -> Result<(), GateError
     )?;
     require_unnamed_action_step(
         &steps[1],
-        "dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067",
+        "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
         &["toolchain", "1.91", "components", "clippy, rustfmt"],
     )?;
     require_plain_command_step(
@@ -567,7 +568,7 @@ fn validate_ci_policy_jobs(jobs: &BTreeMap<String, Job>) -> Result<(), GateError
     )?;
     require_unnamed_action_step(
         &steps[1],
-        "dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067",
+        "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
         &["toolchain", "1.91", "components", "clippy, rustfmt"],
     )?;
     require_plain_command_step(
@@ -643,7 +644,7 @@ fn validate_ci_scope(jobs: &BTreeMap<String, Job>) -> Result<(), GateError> {
     )?;
     require_unnamed_action_step(
         &steps[1],
-        "dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067",
+        "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
         &["toolchain", "1.91"],
     )?;
     require_plain_command_step(
@@ -923,7 +924,7 @@ fn require_exact_release_dependency(job: &Job) -> Result<(), GateError> {
     )?;
     require_unnamed_action_step(
         &steps[1],
-        "dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067",
+        "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
         &["toolchain", "1.91"],
     )?;
     require_command_step(
@@ -1018,7 +1019,7 @@ fn require_exact_release_build(build: &Job) -> Result<(), GateError> {
     require_action_step(
         &steps[5],
         "Upload the native target executables",
-        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
         &[
             "name",
             "release-input-${{ matrix.target }}",
@@ -1070,7 +1071,7 @@ fn require_exact_release_assembly(assemble: &Job) -> Result<(), GateError> {
     require_action_step(
         &steps[1],
         "Download the Linux build input",
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         &[
             "name",
             "release-input-x86_64-unknown-linux-gnu",
@@ -1081,7 +1082,7 @@ fn require_exact_release_assembly(assemble: &Job) -> Result<(), GateError> {
     require_action_step(
         &steps[2],
         "Download the Windows build input",
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         &[
             "name",
             "release-input-x86_64-pc-windows-msvc",
@@ -1092,7 +1093,7 @@ fn require_exact_release_assembly(assemble: &Job) -> Result<(), GateError> {
     require_action_step(
         &steps[3],
         "Download the Apple silicon build input",
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         &[
             "name",
             "release-input-aarch64-apple-darwin",
@@ -1103,7 +1104,7 @@ fn require_exact_release_assembly(assemble: &Job) -> Result<(), GateError> {
     require_action_step(
         &steps[4],
         "Download the Intel macOS build input",
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         &[
             "name",
             "release-input-x86_64-apple-darwin",

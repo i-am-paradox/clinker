@@ -3019,7 +3019,7 @@ mod memory_budget_explain_tests {
     use crate::plan::statistics::StatisticsCatalog;
 
     fn compile_yaml(yaml: &str) -> (PipelineConfig, crate::plan::execution::ExecutionPlanDag) {
-        let config: PipelineConfig = serde_saphyr::from_str(yaml).expect("fixture YAML parses");
+        let config: PipelineConfig = crate::yaml::from_str(yaml).expect("fixture YAML parses");
         let dag = config
             .compile(&CompileContext::default())
             .expect("fixture YAML compiles")

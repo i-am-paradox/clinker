@@ -72,13 +72,14 @@ to [open questions](80_OPEN_QUESTIONS.md) rather than promoting it here.
   explain output, and exhaustive dispatch aligned and prevents runtime code
   from inventing a second graph interpretation.
 - **Evidence:** `PipelineConfig::compile` and `ExecutionPlanDag` in
-  `crates/clinker-plan/src/config/pipeline.rs` and
+  `crates/clinker-plan/src/config/pipeline/` and
   `crates/clinker-plan/src/plan/execution/`, plus the compiled-plan executor
   entry point and compile-fail boundary in
   `crates/clinker-exec/src/executor/mod.rs`.
 - **Exceptions:** A runtime envelope may refresh only the fields enumerated by
-  D-01 through D-11. Persistent reuse and cache behavior remain owned by
-  Phase 5 / PERF-01; this rule does not claim that work has landed.
+  D-01 through D-11. Direct in-process execution and sequential reuse (D-01,
+  D-02, D-05, D-06) have landed; persistent caching (D-07 through D-11) remains
+  owned by Phase 5 / PERF-01.
 - **Verification:** Run the compiled-plan boundary doctest and the smallest
   planner/executor tests named in the command guide; inspect explain output
   when topology or properties change.

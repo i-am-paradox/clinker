@@ -137,13 +137,23 @@ const fn is_retired_terminal_code(code: &str) -> bool {
     bytes.len() == 4 && bytes[0] == b'E' && bytes[1] == b'3' && bytes[2] == b'7' && bytes[3] == b'6'
 }
 
+const fn is_retired_unused_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    bytes.len() == 4
+        && ((bytes[0] == b'E'
+            && bytes[1] == b'2'
+            && ((bytes[2] == b'1' && (bytes[3] == b'4' || bytes[3] == b'5'))
+                || (bytes[2] == b'2' && bytes[3] == b'1')))
+            || (bytes[0] == b'W' && bytes[1] == b'1' && bytes[2] == b'0' && bytes[3] == b'0'))
+}
+
 const fn is_composition_call_surface_code(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 4 && bytes[0] == b'E' && bytes[1] == b'3' && bytes[2] == b'7' && bytes[3] == b'7'
 }
 
 const fn lifecycle_for_code(code: &str) -> DiagnosticLifecycle {
-    if is_retired_terminal_code(code) {
+    if is_retired_terminal_code(code) || is_retired_unused_code(code) {
         DiagnosticLifecycle::RetiredReserved
     } else {
         DiagnosticLifecycle::Active
@@ -238,9 +248,9 @@ diagnostic_registry! {
     "E011", Error, "Log directive sanity (`every` must be valid)";
     // ── Composition binding and the channel/group overlay ───────────────
     "E101", Error, "Composition signature parse error (malformed `.comp.yaml`)";
-    "E102", Error, "Composition body references undeclared port";
+    "E102", Error, "Composition input port does not accept the column the call gives it";
     "E103", Error, "Call site or channel binds undeclared input/config/resource";
-    "E104", Error, "Call site or channel missing required input/config";
+    "E104", Error, "Call site or channel leaves unbound an input or config the composition needs";
     "E106", Error, "Name collision after composition expansion";
     "E107", Error, "Cycle detected in flat post-expansion graph";
     "E108", Error, "Composition body references enclosing scope (IsolatedFromAbove)";
@@ -293,6 +303,7 @@ diagnostic_registry! {
     "E166", Error, "Composition-body window is rooted at a Merge node";
     "E167", Error, "Composition-body window resolves through an undeclared input port";
     "E168", Error, "Composition-body window root schema is missing or incompatible";
+    "E169", Error, "Composition body uses a column its input port does not declare";
     "E171", Error, "Scoped-var reader is not a DAG descendant of the Transform that writes it";
     "E172", Error, "`$source` scoped var read downstream of a Merge/Combine node (the per-source value is ambiguous there)";
     "E173", Error, "Composition body reads a parent-scope `$pipeline` / `$source` var its `_compose.scoped_vars` schema does not opt into";
@@ -851,6 +862,9 @@ pub struct Diagnostic {
     /// or downstream tooling. `None` for codes that have no structured
     /// data beyond the message string.
     pub payload: Option<DiagnosticPayload>,
+    /// Source file whose lines this diagnostic's spans index when different
+    /// from the top-level pipeline file (for example a `.comp.yaml` body).
+    pub source_file: Option<std::path::PathBuf>,
 }
 
 impl Diagnostic {
@@ -884,6 +898,7 @@ impl Diagnostic {
             secondary: Vec::new(),
             help: None,
             payload: None,
+            source_file: None,
         }
     }
 
@@ -911,6 +926,7 @@ impl Diagnostic {
             secondary: Vec::new(),
             help: None,
             payload: None,
+            source_file: None,
         }
     }
 
@@ -929,6 +945,21 @@ impl Diagnostic {
     pub fn with_payload(mut self, payload: DiagnosticPayload) -> Self {
         self.payload = Some(payload);
         self
+    }
+
+    /// Attach the source file whose lines this diagnostic's spans index.
+    pub fn with_source_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.source_file = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Record `path` as the diagnostic's source file unless an inner scope
+    /// already attributed it to a more specific file (for example a nested
+    /// `.comp.yaml` body).
+    pub fn set_source_file_if_unset(&mut self, path: impl AsRef<Path>) {
+        if self.source_file.is_none() {
+            self.source_file = Some(path.as_ref().to_path_buf());
+        }
     }
 
     /// Convert a `serde_saphyr` parse error into a diagnostic. The error's

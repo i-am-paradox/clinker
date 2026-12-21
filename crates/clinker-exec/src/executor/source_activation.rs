@@ -81,6 +81,7 @@ impl SourceActivationController {
         logical_prefix: &str,
         memory: &Arc<MemoryArbitrator>,
         shutdown: Option<crate::pipeline::shutdown::ShutdownToken>,
+        failure_stop: crate::pipeline::shutdown::FailureStop,
         telemetry: Option<&TelemetryProducer>,
         allocation: &crate::executor::preparation::AllocationAttribution,
     ) -> Result<Option<ActivatedSourceGroup>, PipelineError> {
@@ -92,7 +93,7 @@ impl SourceActivationController {
             .groups()
             .iter()
             .find(|group| group.members().contains(&instance))
-            .ok_or_else(|| PipelineError::Internal {
+            .ok_or_else(|| PipelineError::PlanMismatch {
                 op: "source-activation",
                 node: String::new(),
                 detail: "compiled body Source has no sealed activation group".to_string(),
@@ -160,6 +161,7 @@ impl SourceActivationController {
                 .consumers
                 .push((source_name.clone(), (consumer_id, handle)));
             let worker_shutdown = shutdown.clone();
+            let worker_failure_stop = failure_stop.clone();
             let lifecycle_telemetry = telemetry.cloned();
             let source_runtime = self.source_runtime.clone();
             let stream_end = stream.end(&logical_source_name);
@@ -183,6 +185,7 @@ impl SourceActivationController {
                                         input,
                                         stream,
                                         worker_shutdown,
+                                        worker_failure_stop,
                                         None,
                                         source_runtime,
                                     ),
@@ -281,7 +284,7 @@ fn source_name_for(
         .node_weights()
         .find(|node| node.id() == instance.source_node)
         .map(PlanNode::name)
-        .ok_or_else(|| PipelineError::Internal {
+        .ok_or_else(|| PipelineError::PlanMismatch {
             op: "source-activation",
             node: String::new(),
             detail: "sealed Source identity is absent from the active body DAG".to_string(),
@@ -302,7 +305,7 @@ fn source_body_for(
             } if *id == instance.source_node => Some(&payload.body),
             _ => None,
         })
-        .ok_or_else(|| PipelineError::Internal {
+        .ok_or_else(|| PipelineError::PlanMismatch {
             op: "source-activation",
             node: String::new(),
             detail: "sealed body Source has no retained reader contract".to_string(),
@@ -454,7 +457,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/memory_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input }
@@ -793,7 +795,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/memory_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input }
@@ -957,7 +958,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/memory_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input, other_input: shared_input }

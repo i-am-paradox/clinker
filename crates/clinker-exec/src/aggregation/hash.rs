@@ -26,7 +26,8 @@ use clinker_plan::config::{NullOrder, SortField, SortOrder};
 
 use super::error::HashAggError;
 use super::spill::{
-    AggMergeEntry, AggSpillEntry, AggSpillFile, AggSpillReader, AggSpillWriter, SpillState,
+    AggMergeEntry, AggSpillEntryRef, AggSpillFile, AggSpillReader, AggSpillWriter, SpillState,
+    SpillStateRef,
 };
 use super::{
     AggregateEvalScope, AggregatorGroupState, BufferedGroupState, CompiledBindingArg, SortRow,
@@ -98,6 +99,31 @@ fn heap_bytes_per_group(factory: &AccumulatorFactory, gb_count: usize) -> usize 
     let acc_heap = factory.compiled().bindings.len() * std::mem::size_of::<AccumulatorEnum>();
 
     key_heap + acc_heap
+}
+
+/// Conservative per-`SourceRowId` slot overhead in `retract_row_keys`
+/// (hashbrown control byte + key + `Vec` header).
+const RETRACT_ROW_KEY_ENTRY_OVERHEAD: usize = std::mem::size_of::<
+    crate::executor::stream_event::SourceRowId,
+>() + std::mem::size_of::<Vec<Vec<GroupByKey>>>()
+    + 16;
+
+fn retract_key_vec_bytes(key: &[GroupByKey]) -> usize {
+    let mut bytes = std::mem::size_of::<Vec<GroupByKey>>() + std::mem::size_of_val(key);
+    for k in key {
+        if let GroupByKey::Str(s) = k {
+            bytes = bytes.saturating_add(s.len());
+        }
+    }
+    bytes
+}
+
+fn retract_keys_entry_bytes(keys: &[Vec<GroupByKey>]) -> usize {
+    let mut bytes = RETRACT_ROW_KEY_ENTRY_OVERHEAD;
+    for k in keys {
+        bytes = bytes.saturating_add(retract_key_vec_bytes(k));
+    }
+    bytes
 }
 
 /// Whether a group table holding `len` groups in `allocation` bytes would
@@ -265,6 +291,14 @@ impl<S, H: std::hash::BuildHasher> GroupTable<S, H> {
             .map(|slot| &slot.state)
     }
 
+    /// Mutable state of the group `key`, if the table holds it. Hashes `key` once.
+    pub(crate) fn get_mut(&mut self, key: &[GroupByKey]) -> Option<&mut S> {
+        let hash = self.hash_key(key);
+        self.slots
+            .find_mut(hash, |slot| slot.hash == hash && slot.key[..] == *key)
+            .map(|slot| &mut slot.state)
+    }
+
     /// Whether the table holds the group `key`. Hashes `key` once.
     pub fn contains_key(&self, key: &[GroupByKey]) -> bool {
         self.get(key).is_some()
@@ -420,6 +454,14 @@ pub struct HashAggregator {
     /// Both tables start empty, and an empty [`GroupTable`] allocates
     /// nothing, so the strict path observes zero overhead.
     buffered_groups: GroupTable<BufferedGroupState>,
+    /// Optional `SourceRowId -> group keys` index populated only while
+    /// `keep_for_retraction()` is active (relaxed-CK aggregates). Turns
+    /// `retract_row` from `O(groups * rows)` into `O(1)` lookup per retracted
+    /// row and ensures a row fanned out into multiple groups retracts from all
+    /// of them. `None` on strict pipelines (zero allocation/overhead).
+    retract_row_keys: Option<
+        hashbrown::HashMap<crate::executor::stream_event::SourceRowId, Vec<Vec<GroupByKey>>>,
+    >,
     /// Mirror of `compiled.requires_buffer_mode`. Hoisted to a per-
     /// aggregator field so the hot loop dispatches without an
     /// `Arc<CompiledAggregate>` deref on every record.
@@ -567,6 +609,7 @@ impl HashAggregator {
             records_since_rss_check: 0,
             lineage,
             buffered_groups: GroupTable::new(),
+            retract_row_keys: None,
             buffer_mode,
             consumer_handle,
             reclaim_by_spill,
@@ -632,6 +675,37 @@ impl HashAggregator {
     /// stays until it drops.
     pub(crate) fn keep_for_retraction(&mut self) {
         self.leave_reclaim();
+        if self.retract_row_keys.is_none() {
+            let mut idx: hashbrown::HashMap<
+                crate::executor::stream_event::SourceRowId,
+                Vec<Vec<GroupByKey>>,
+            > = hashbrown::HashMap::new();
+            let mut charged = 0usize;
+            for (k, state) in self.groups.iter() {
+                for &(row_id, _) in &state.input_rows {
+                    let entry = idx.entry(row_id).or_insert_with(|| {
+                        charged = charged.saturating_add(RETRACT_ROW_KEY_ENTRY_OVERHEAD);
+                        Vec::new()
+                    });
+                    charged = charged.saturating_add(retract_key_vec_bytes(k));
+                    entry.push(k.clone());
+                }
+            }
+            for (k, state) in self.buffered_groups.iter() {
+                for &(row_id, _) in &state.input_rows {
+                    let entry = idx.entry(row_id).or_insert_with(|| {
+                        charged = charged.saturating_add(RETRACT_ROW_KEY_ENTRY_OVERHEAD);
+                        Vec::new()
+                    });
+                    charged = charged.saturating_add(retract_key_vec_bytes(k));
+                    entry.push(k.clone());
+                }
+            }
+            if charged > 0 {
+                self.add_value_heap_bytes(charged);
+            }
+            self.retract_row_keys = Some(idx);
+        }
     }
 
     /// From here on no spill a reclaim pass could ask for frees anything:
@@ -821,6 +895,20 @@ impl HashAggregator {
         //    flat lineage vec without a parallel HashMap; the closure
         //    only fires for new groups, so existing keys keep their
         //    original index.
+        if let Some(retract_key) = self.retract_row_keys.is_some().then(|| key.clone()) {
+            let mut retract_charge = 0usize;
+            if let Some(idx_map) = self.retract_row_keys.as_mut() {
+                let entry = idx_map.entry(row_num).or_insert_with(|| {
+                    retract_charge = retract_charge.saturating_add(RETRACT_ROW_KEY_ENTRY_OVERHEAD);
+                    Vec::new()
+                });
+                retract_charge = retract_charge.saturating_add(retract_key_vec_bytes(&retract_key));
+                entry.push(retract_key);
+            }
+            if retract_charge > 0 {
+                self.add_value_heap_bytes(retract_charge);
+            }
+        }
         let next_group_idx = self.groups.len() as u32;
         let group_state = self.groups.entry_or_insert_with(key, || {
             let mut state = AggregatorGroupState::new(self.factory.create_accumulators());
@@ -1060,6 +1148,20 @@ impl HashAggregator {
         //    index stamping mirrors the fold-mode lineage path so the
         //    rollback step can address groups by index without a parallel
         //    HashMap lookup.
+        if let Some(retract_key) = self.retract_row_keys.is_some().then(|| key.clone()) {
+            let mut retract_charge = 0usize;
+            if let Some(idx_map) = self.retract_row_keys.as_mut() {
+                let entry = idx_map.entry(row_num).or_insert_with(|| {
+                    retract_charge = retract_charge.saturating_add(RETRACT_ROW_KEY_ENTRY_OVERHEAD);
+                    Vec::new()
+                });
+                retract_charge = retract_charge.saturating_add(retract_key_vec_bytes(&retract_key));
+                entry.push(retract_key);
+            }
+            if retract_charge > 0 {
+                self.add_value_heap_bytes(retract_charge);
+            }
+        }
         let next_group_idx = self.buffered_groups.len() as u32;
         let group_state = self.buffered_groups.entry_or_insert_with(key, || {
             let mut state = BufferedGroupState::new();
@@ -1185,7 +1287,7 @@ impl HashAggregator {
     ///   `Max`) recompute byte-identically to a feed-from-scratch over the
     ///   surviving rows.
     ///
-    /// Both paths return [`HashAggError::Spill`] when the row id is not
+    /// Both paths return [`HashAggError::RowNotFound`] when the row id is not
     /// found in any in-memory group; spilled groups cannot be retracted
     /// in-place because the on-disk encoding is finalized accumulator
     /// state. The orchestrator's degrade-fallback surface catches that
@@ -1204,80 +1306,79 @@ impl HashAggregator {
         }
 
         if self.buffer_mode {
-            for state in self.buffered_groups.values_mut() {
-                if let Some(idx) = state
-                    .input_rows
-                    .iter()
-                    .position(|(row_id, _)| *row_id == input_row_id)
-                {
-                    let removed = state.contributions.remove(idx);
-                    state.input_rows.remove(idx);
-                    state.representative_row =
-                        state.input_rows.iter().map(|(row_id, _)| *row_id).min();
-                    let row_charge = std::mem::size_of::<Value>().saturating_mul(removed.len())
-                        + removed.iter().map(Value::heap_size).sum::<usize>()
-                        + std::mem::size_of::<Vec<Value>>()
-                        + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>(
-                        );
-                    self.sub_value_heap_bytes(row_charge);
-                    return Ok(());
+            let mut charges: Vec<usize> = Vec::new();
+            let mut retract_release = 0usize;
+            if let Some(ref mut idx_map) = self.retract_row_keys {
+                let Some(group_keys) = idx_map.remove(&input_row_id) else {
+                    return Err(HashAggError::RowNotFound(input_row_id));
+                };
+                retract_release = retract_keys_entry_bytes(&group_keys);
+                for gkey in group_keys {
+                    if let Some(state) = self.buffered_groups.get_mut(&gkey)
+                        && let Some(charge) = retract_buffered_from_group(state, input_row_id)
+                    {
+                        charges.push(charge);
+                    }
+                }
+            } else {
+                for state in self.buffered_groups.values_mut() {
+                    if let Some(charge) = retract_buffered_from_group(state, input_row_id) {
+                        charges.push(charge);
+                    }
                 }
             }
-            return Err(HashAggError::Spill(format!(
-                "retract_row {input_row_id} not found in any buffered group"
-            )));
+            if retract_release > 0 {
+                self.sub_value_heap_bytes(retract_release);
+            }
+            if charges.is_empty() {
+                return Err(HashAggError::RowNotFound(input_row_id));
+            }
+            for row_charge in charges {
+                self.sub_value_heap_bytes(row_charge);
+            }
+            return Ok(());
         }
 
-        // Lineage path: walk every group, find the row in `input_rows`,
-        // sub each binding's accumulator with the cached retract Value.
+        // Lineage path: look up matching group(s) via the retraction index
+        // when active (O(1)), or fall back to scanning all groups, and
+        // subtract each binding's accumulator using the cached retract Value.
         let bindings = self.factory.compiled().bindings.clone();
-        for state in self.groups.values_mut() {
-            let Some(idx) = state
-                .input_rows
-                .iter()
-                .position(|(row_id, _)| *row_id == input_row_id)
-            else {
-                continue;
+        let mut deltas: Vec<(usize, isize)> = Vec::new();
+        let mut retract_release = 0usize;
+        if let Some(ref mut idx_map) = self.retract_row_keys {
+            let Some(group_keys) = idx_map.remove(&input_row_id) else {
+                return Err(HashAggError::RowNotFound(input_row_id));
             };
-            let values = state.retract_values.remove(idx);
-            state.input_rows.remove(idx);
-            state.representative_row = state.input_rows.iter().map(|(row_id, _)| *row_id).min();
-            let mut value_cursor = 0usize;
-            let mut total_delta: isize = 0;
-            for (binding, acc) in bindings.iter().zip(state.row.iter_mut()) {
-                match &binding.arg {
-                    BindingArg::Pair(_, _) => {
-                        let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
-                        let w = values.get(value_cursor + 1).cloned().unwrap_or(Value::Null);
-                        total_delta += acc.sub_weighted(&v, &w);
-                        value_cursor += 2;
-                    }
-                    _ => {
-                        let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
-                        total_delta += acc.sub(&v);
-                        value_cursor += 1;
-                    }
+            retract_release = retract_keys_entry_bytes(&group_keys);
+            for gkey in group_keys {
+                if let Some(state) = self.groups.get_mut(&gkey)
+                    && let Some(delta) = retract_lineage_from_group(state, &bindings, input_row_id)
+                {
+                    deltas.push(delta);
                 }
             }
-            // Apply the heap delta. The retract_values entry has already
-            // been removed; charge that off too.
-            let removed_row_charge = std::mem::size_of::<Value>().saturating_mul(values.len())
-                + values.iter().map(Value::heap_size).sum::<usize>()
-                + std::mem::size_of::<Vec<Value>>()
-                + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>();
+        } else {
+            for state in self.groups.values_mut() {
+                if let Some(delta) = retract_lineage_from_group(state, &bindings, input_row_id) {
+                    deltas.push(delta);
+                }
+            }
+        }
+        if retract_release > 0 {
+            self.sub_value_heap_bytes(retract_release);
+        }
+        if deltas.is_empty() {
+            return Err(HashAggError::RowNotFound(input_row_id));
+        }
+        for (removed_row_charge, total_delta) in deltas {
             self.sub_value_heap_bytes(removed_row_charge);
-            // Negative `total_delta` is a shrink; saturating-sub clamps
-            // at zero against the running total.
             if total_delta < 0 {
                 self.sub_value_heap_bytes((-total_delta) as usize);
             } else {
                 self.add_value_heap_bytes(total_delta as usize);
             }
-            return Ok(());
         }
-        Err(HashAggError::Spill(format!(
-            "retract_row {input_row_id} not found in any lineage group"
-        )))
+        Ok(())
     }
 
     /// Drive the aggregator to completion without consuming it. Used by
@@ -1368,8 +1469,8 @@ impl HashAggregator {
 
     /// Spill the in-memory groups to disk as postcard, optionally LZ4.
     ///
-    /// 1. Drain `self.groups` (fold-mode) or `self.buffered_groups`
-    ///    (buffer-mode) into a Vec, wrapping each state in `SpillState`.
+    /// 1. Borrow `self.groups` (fold-mode) or `self.buffered_groups`
+    ///    (buffer-mode) until the spill file is committed.
     /// 2. Encode sort keys and sort by memcmp bytes so the k-way merge
     ///    can walk entries in group-key order.
     /// 3. Write each `AggSpillEntry` (sort_key + group_key + state) as a
@@ -1382,21 +1483,19 @@ impl HashAggregator {
     ///    arbitrator's disk-spill accounting; a cap breach returns
     ///    [`HashAggError::SpillCapExceeded`] (E320). Otherwise push the
     ///    `AggSpillFile` onto `self.spill_files`.
-    /// 5. Reset `value_heap_bytes = 0`.
+    /// 5. Clear the committed groups, lineage, and value-heap tally.
     fn spill(&mut self) -> Result<(), HashAggError> {
-        // 1. Drain. Buffer-mode aggregators write `SpillState::Buffered`
-        //    entries, fold-mode write `Folded`. Both modes flow through
-        //    one writer pipeline so the postcard+LZ4 framing and sort-key
-        //    encoding stay shared.
-        let drained: Vec<(Vec<GroupByKey>, SpillState)> = if self.buffer_mode {
+        // Keep the authoritative table intact until every write and the
+        // final flush succeed. These references do not clone group state.
+        let entries: Vec<(_, SpillStateRef<'_>)> = if self.buffer_mode {
             self.buffered_groups
-                .drain()
-                .map(|(k, s)| (k, SpillState::Buffered(s)))
+                .iter()
+                .map(|(k, s)| (k, SpillStateRef::Buffered(s)))
                 .collect()
         } else {
             self.groups
-                .drain()
-                .map(|(k, s)| (k, SpillState::Folded(s)))
+                .iter()
+                .map(|(k, s)| (k, SpillStateRef::Folded(s)))
                 .collect()
         };
 
@@ -1407,10 +1506,10 @@ impl HashAggregator {
 
         let gb_count = self.group_by_indices.len();
         let schema_cols = self.spill_schema.column_count();
-        let mut prepared: Vec<(Vec<u8>, usize)> = Vec::with_capacity(drained.len());
-        for (idx, (key, _state)) in drained.iter().enumerate() {
+        let mut prepared: Vec<(Vec<u8>, usize)> = Vec::with_capacity(entries.len());
+        for (idx, (key, _state)) in entries.iter().enumerate() {
             let mut values: Vec<Value> = Vec::with_capacity(schema_cols);
-            for gk in key {
+            for gk in key.iter() {
                 values.push(gk.to_value());
             }
             // Pad the non-group-by tail (`__acc_state`, `__meta_tracker`) with
@@ -1432,11 +1531,11 @@ impl HashAggregator {
         //    resolved `[storage.spill] compress` decision.
         let mut writer = AggSpillWriter::new(self.spill_dir.as_deref(), self.spill_compress)?;
         for (sort_key, idx) in prepared {
-            let (key, state) = &drained[idx];
-            let entry = AggSpillEntry {
-                sort_key,
-                group_key: key.clone(),
-                state: state.clone(),
+            let (key, state) = &entries[idx];
+            let entry = AggSpillEntryRef {
+                sort_key: &sort_key,
+                group_key: key,
+                state,
             };
             writer.write_entry(&entry)?;
         }
@@ -1460,6 +1559,9 @@ impl HashAggregator {
             });
         }
         self.spill_files.push(spill_file);
+        drop(entries);
+        self.groups.drain().for_each(drop);
+        self.buffered_groups.drain().for_each(drop);
 
         // 5. All per-group value heap bytes are now off-process.
         self.reset_value_heap_bytes();
@@ -1470,6 +1572,11 @@ impl HashAggregator {
         // finalize time when a downstream caller asks for it.
         if let Some(lin) = self.lineage.as_mut() {
             lin.clear();
+        }
+        if let Some(idx_map) = self.retract_row_keys.as_mut() {
+            // Drop the backing table allocation so capacity is released on spill
+            // alongside `reset_value_heap_bytes()`.
+            *idx_map = hashbrown::HashMap::new();
         }
         Ok(())
     }
@@ -1878,6 +1985,60 @@ pub(crate) fn empty_global_fold_row(
     let empty_key: Vec<GroupByKey> = Vec::new();
     let state = AggregatorGroupState::new(factory.create_accumulators());
     finalize_group_inner(factory, output_schema, transform_name, &empty_key, &state)
+}
+
+fn retract_buffered_from_group(
+    state: &mut BufferedGroupState,
+    input_row_id: crate::executor::stream_event::SourceRowId,
+) -> Option<usize> {
+    let idx = state
+        .input_rows
+        .iter()
+        .position(|(row_id, _)| *row_id == input_row_id)?;
+    let removed = state.contributions.remove(idx);
+    state.input_rows.remove(idx);
+    state.representative_row = state.input_rows.iter().map(|(row_id, _)| *row_id).min();
+    let row_charge = std::mem::size_of::<Value>().saturating_mul(removed.len())
+        + removed.iter().map(Value::heap_size).sum::<usize>()
+        + std::mem::size_of::<Vec<Value>>()
+        + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>();
+    Some(row_charge)
+}
+
+fn retract_lineage_from_group(
+    state: &mut AggregatorGroupState,
+    bindings: &[AggregateBinding],
+    input_row_id: crate::executor::stream_event::SourceRowId,
+) -> Option<(usize, isize)> {
+    let idx = state
+        .input_rows
+        .iter()
+        .position(|(row_id, _)| *row_id == input_row_id)?;
+    let values = state.retract_values.remove(idx);
+    state.input_rows.remove(idx);
+    state.representative_row = state.input_rows.iter().map(|(row_id, _)| *row_id).min();
+    let mut value_cursor = 0usize;
+    let mut total_delta: isize = 0;
+    for (binding, acc) in bindings.iter().zip(state.row.iter_mut()) {
+        match &binding.arg {
+            BindingArg::Pair(_, _) => {
+                let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
+                let w = values.get(value_cursor + 1).cloned().unwrap_or(Value::Null);
+                total_delta += acc.sub_weighted(&v, &w);
+                value_cursor += 2;
+            }
+            _ => {
+                let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
+                total_delta += acc.sub(&v);
+                value_cursor += 1;
+            }
+        }
+    }
+    let removed_row_charge = std::mem::size_of::<Value>().saturating_mul(values.len())
+        + values.iter().map(Value::heap_size).sum::<usize>()
+        + std::mem::size_of::<Vec<Value>>()
+        + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>();
+    Some((removed_row_charge, total_delta))
 }
 
 #[cfg(test)]
@@ -3324,6 +3485,86 @@ mod spill_trigger_tests {
     }
 
     #[test]
+    fn failed_spill_write_preserves_groups_and_allows_retry() {
+        for compress in [false, true] {
+            for buffered in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut agg = build_test_aggregator_relaxed(
+                    &[("k", Type::String), ("v", Type::Int)],
+                    &["k"],
+                    if buffered {
+                        "emit k = k\nemit n = min(v)"
+                    } else {
+                        "emit k = k\nemit n = count(*)"
+                    },
+                    10_000_000,
+                    Some(dir.path().to_path_buf()),
+                    true,
+                );
+                agg.spill_compress = compress;
+                let input = make_schema(&["k", "v"]);
+                let stable = StableEvalContext::test_default();
+                let file: Arc<str> = Arc::from("t.csv");
+                for i in 0..32u64 {
+                    let r = make_record(
+                        &input,
+                        vec![
+                            Value::String(format!("k{}", i % 8).into()),
+                            Value::Integer(i as i64),
+                        ],
+                    );
+                    agg.add_record(&r, i, &ctx_for(&stable, &file, i)).unwrap();
+                }
+                let snapshot = |agg: &HashAggregator| {
+                    let mut entries: Vec<Vec<u8>> = if buffered {
+                        agg.buffered_groups
+                            .iter()
+                            .map(|entry| postcard::to_stdvec(&entry).unwrap())
+                            .collect()
+                    } else {
+                        agg.groups
+                            .iter()
+                            .map(|entry| postcard::to_stdvec(&entry).unwrap())
+                            .collect()
+                    };
+                    entries.sort();
+                    entries
+                };
+                let before = snapshot(&agg);
+                assert_eq!(before.len(), 8);
+                let heap_before = agg.value_heap_bytes();
+                let lineage_before = agg.lineage.clone();
+                let fault = super::super::fail_next_spill_write_for_test(dir.path().to_path_buf());
+                agg.spill()
+                    .expect_err("injected write failure must be returned");
+                assert!(fault.fired());
+                assert_eq!(
+                    snapshot(&agg),
+                    before,
+                    "a failed write must retain every accepted group"
+                );
+                assert_eq!(agg.value_heap_bytes(), heap_before);
+                assert_eq!(agg.lineage, lineage_before);
+                assert!(agg.spill_files().is_empty());
+                agg.spill()
+                    .expect("the one-shot failure permits a subsequent successful spill");
+                assert!(agg.groups.is_empty() && agg.buffered_groups.is_empty());
+                let mut out = Vec::new();
+                agg.finalize(&ctx_for(&stable, &file, 0), &mut out).unwrap();
+                assert_eq!(out.len(), 8);
+                for (row, _) in out {
+                    let key = row.values()[0].to_string();
+                    let i: i64 = key.trim_start_matches('k').parse().unwrap();
+                    assert_eq!(
+                        row.values()[1],
+                        Value::Integer(if buffered { i } else { 4 })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn spill_past_disk_cap_returns_spill_cap_exceeded() {
         // Mirrors the reshape/cull disk-cap unit tests: a one-byte disk cap
         // must abort the aggregate's first spill flush with SpillCapExceeded
@@ -3906,6 +4147,103 @@ mod spill_trigger_tests {
             ),
             other => panic!("expected Integer lo, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_retract_row_keys_charges_and_releases_value_heap_bytes() {
+        let stable = StableEvalContext::test_default();
+        let file: Arc<str> = Arc::from("retract_charge.csv");
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Compare two identical relaxed aggregators: one without keep_for_retraction()
+        // and one with it active, isolating the retract_row_keys charge exactly.
+        let mut baseline = build_test_aggregator_relaxed(
+            &[("k", Type::String), ("v", Type::Int)],
+            &["k"],
+            "emit k = k\nemit total = sum(v)",
+            10 * 1024 * 1024,
+            None,
+            true,
+        );
+        let mut indexed = build_test_aggregator_relaxed(
+            &[("k", Type::String), ("v", Type::Int)],
+            &["k"],
+            "emit k = k\nemit total = sum(v)",
+            10 * 1024 * 1024,
+            Some(dir.path().to_path_buf()),
+            true,
+        );
+        indexed.keep_for_retraction();
+
+        let key_str = "group-key-with-heap-payload-0123456789";
+        let row_id = crate::executor::stream_event::SourceRowId::new(
+            <clinker_plan::plan::PlanNodeId as clinker_plan::plan::EntityRef>::new(1),
+            1,
+        );
+        let rec = make_record_with_source(
+            &["k", "v"],
+            vec![Value::String(key_str.into()), Value::Integer(42)],
+            "src",
+        );
+
+        baseline
+            .add_record(&rec, row_id, &ctx_for(&stable, &file, 1))
+            .expect("baseline add");
+        indexed
+            .add_record(&rec, row_id, &ctx_for(&stable, &file, 1))
+            .expect("indexed add");
+
+        let expected_retract_charge = RETRACT_ROW_KEY_ENTRY_OVERHEAD
+            + retract_key_vec_bytes(&[GroupByKey::Str(key_str.into())]);
+        assert_eq!(
+            indexed.value_heap_bytes(),
+            baseline.value_heap_bytes() + expected_retract_charge,
+            "relaxed retract_row_keys index must be charged into value_heap_bytes"
+        );
+
+        indexed.retract_row(row_id).expect("retract");
+        assert!(
+            indexed.value_heap_bytes() < baseline.value_heap_bytes() + expected_retract_charge,
+            "retract_row must release the removed retract_row_keys charge"
+        );
+
+        // Re-insert, confirm a failed spill retains retract_row_keys, then
+        // succeed and verify backing capacity is dropped.
+        indexed
+            .add_record(&rec, row_id, &ctx_for(&stable, &file, 2))
+            .expect("re-add");
+        let heap_before_fail = indexed.value_heap_bytes();
+        let cap_before_fail = indexed
+            .retract_row_keys
+            .as_ref()
+            .expect("index retained as Option")
+            .capacity();
+        assert!(heap_before_fail >= expected_retract_charge);
+        assert!(cap_before_fail > 0);
+        let fault = super::super::fail_next_spill_write_for_test(dir.path().to_path_buf());
+        indexed.spill().expect_err("injected spill write failure");
+        assert!(fault.fired());
+        assert_eq!(indexed.value_heap_bytes(), heap_before_fail);
+        assert_eq!(
+            indexed
+                .retract_row_keys
+                .as_ref()
+                .expect("index retained as Option")
+                .capacity(),
+            cap_before_fail,
+            "failed spill must retain retract_row_keys backing capacity"
+        );
+        indexed.spill().expect("spill");
+        assert_eq!(indexed.value_heap_bytes(), 0);
+        assert_eq!(
+            indexed
+                .retract_row_keys
+                .as_ref()
+                .expect("index retained as Option")
+                .capacity(),
+            0,
+            "spill must release retract_row_keys backing capacity"
+        );
     }
 
     // ----------------------------------------------------------------
