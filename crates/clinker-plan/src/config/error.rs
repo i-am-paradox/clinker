@@ -43,9 +43,10 @@ impl From<crate::yaml::YamlError> for ConfigError {
     }
 }
 
-// Regex for ${VAR} and ${VAR:-default} interpolation
+// Regex for ${VAR} and ${VAR:-default} interpolation (anchored at offset 0 so
+// repeated bare '$' characters fail in O(1) instead of scanning to EOF).
 static ENV_VAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}").unwrap());
+    LazyLock::new(|| Regex::new(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}").unwrap());
 
 /// The result of substituting `${VAR}` references into a config document.
 ///
@@ -78,8 +79,8 @@ pub struct Interpolation {
 /// runtime vars. This allows channel variables to shadow system env vars.
 ///
 /// `$${VAR}` produces literal `${VAR}` (escape, same as Docker Compose /
-/// Kubernetes convention). The `$$` is replaced with a NULL byte placeholder
-/// before the main regex, then restored after all substitution.
+/// Kubernetes convention), handled in a single pass without sentinel bytes so
+/// literal NUL bytes never panic or collide with `$`.
 ///
 /// Missing var without default produces `ConfigError::EnvVar`.
 pub fn interpolate_env_vars(
@@ -107,23 +108,30 @@ fn interpolate_env_vars_with_metadata_using(
     extra_vars: &[(&str, &str)],
     mut env_var: impl FnMut(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Interpolation, ConfigError> {
-    // Step 1: Replace $$ with NULL byte placeholder before main regex.
-    // NULL bytes do not appear in valid YAML config files.
-    debug_assert!(
-        !yaml.contains('\0'),
-        "input YAML contains NULL bytes — $$ escape placeholder collision"
-    );
-    let escaped = yaml.replace("$$", "\0");
-
-    // Step 2: Run regex substitution with extra_vars priority
-    let mut result = String::with_capacity(escaped.len());
-    let mut last_end = 0;
+    let mut result = String::with_capacity(yaml.len());
+    let mut pos = 0;
     // Tracked across every substitution source -- an override, the
     // environment, and an inline default can each carry a YAML line break.
     let mut shifted_lines = false;
 
-    for caps in ENV_VAR_RE.captures_iter(&escaped) {
+    while let Some(rel) = yaml[pos..].find('$') {
+        let dollar = pos + rel;
+        result.push_str(&yaml[pos..dollar]);
+
+        let rest = &yaml[dollar..];
+        if rest.starts_with("$$") {
+            result.push('$');
+            pos = dollar + 2;
+            continue;
+        }
+
+        let Some(caps) = ENV_VAR_RE.captures(rest) else {
+            result.push('$');
+            pos = dollar + 1;
+            continue;
+        };
         let full_match = caps.get(0).unwrap();
+
         let var_name = caps.get(1).unwrap().as_str();
         let default_value = caps.get(2).map(|m| m.as_str());
 
@@ -142,12 +150,9 @@ fn interpolate_env_vars_with_metadata_using(
         {
             return Err(ConfigError::Validation(format!(
                 "invalid environment variable name '{}' at position {} — must match [A-Z_][A-Z0-9_]*",
-                var_name,
-                full_match.start()
+                var_name, dollar
             )));
         }
-
-        result.push_str(&escaped[last_end..full_match.start()]);
 
         // Check extra_vars first, then system env
         if let Some(value) = extra_vars
@@ -165,27 +170,27 @@ fn interpolate_env_vars_with_metadata_using(
                 }
                 Err(_) => match default_value {
                     Some(default) => {
-                        shifted_lines |= contains_yaml_line_break(default);
-                        result.push_str(default);
+                        let unescaped = default.replace("$$", "$");
+                        shifted_lines |= contains_yaml_line_break(&unescaped);
+                        result.push_str(&unescaped);
                     }
                     None => {
                         return Err(ConfigError::EnvVar {
                             var_name: var_name.to_string(),
-                            position: full_match.start(),
+                            position: dollar,
                         });
                     }
                 },
             }
         }
 
-        last_end = full_match.end();
+        pos = dollar + full_match.end();
     }
 
-    result.push_str(&escaped[last_end..]);
+    result.push_str(&yaml[pos..]);
 
-    // Step 3: Restore NULL byte placeholder → $
     Ok(Interpolation {
-        text: result.replace('\0', "$"),
+        text: result,
         shifted_lines,
     })
 }
@@ -208,6 +213,23 @@ pub fn parse_config(yaml: &str) -> Result<PipelineConfig, ConfigError> {
     Ok(config)
 }
 
+/// Parse and validate a pipeline config from a YAML string without reading
+/// host environment variables.
+///
+/// Any `${VAR}` placeholder without an inline default fails with
+/// [`ConfigError::EnvVar`] instead of consulting `std::env::var`, keeping
+/// fuzzing and other untrusted-input callers deterministic and free of host
+/// secret exposure.
+pub fn parse_config_without_env(yaml: &str) -> Result<PipelineConfig, ConfigError> {
+    let interpolated = interpolate_env_vars_with_metadata_using(yaml, &[], |_| {
+        Err(std::env::VarError::NotPresent)
+    })?
+    .text;
+    let config: PipelineConfig = crate::yaml::from_str(&interpolated)?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
 /// Read, interpolate, and parse a pipeline config from a YAML file path
 /// **without** running `validate_config`.
 ///
@@ -223,7 +245,7 @@ pub fn parse_config_with_vars(
     path: &std::path::Path,
     extra_vars: &[(&str, &str)],
 ) -> Result<PipelineConfig, ConfigError> {
-    let yaml = std::fs::read_to_string(path)?;
+    let yaml = crate::yaml::read_bounded_to_string(path)?;
     parse_config_source(&yaml, extra_vars)
 }
 
@@ -461,6 +483,51 @@ mod interpolation_tests {
             "an environment override that removes a YAML line break must invalidate raw line mapping"
         );
     }
+
+    #[test]
+    fn nul_bytes_do_not_panic_or_collide_with_dollar_escape() {
+        let yaml = "pipeline:\n  name: \"a\0b\"\n  literal: $${FOO}\n";
+        let interpolation = interpolate_env_vars_with_metadata(yaml, &[]).unwrap();
+        assert_eq!(
+            interpolation.text,
+            "pipeline:\n  name: \"a\0b\"\n  literal: ${FOO}\n"
+        );
+        let err = parse_config("pipeline:\n  name: \0bad\n$$x\0");
+        assert!(
+            err.is_err(),
+            "invalid NUL-bearing YAML should error cleanly without panicking"
+        );
+    }
+
+    #[test]
+    fn dollar_escape_forms_expand_deterministically() {
+        let yaml = "a: $${VAR}\nb: $$${VAR}\nc: ${MISSING:-a$$b}\n";
+        let out = interpolate_env_vars(yaml, &[("VAR", "val")]).unwrap();
+        assert_eq!(out, "a: ${VAR}\nb: $val\nc: a$b\n");
+    }
+
+    #[test]
+    fn parse_config_without_env_ignores_host_environment() {
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "test precondition: PATH should be set in host environment"
+        );
+        let yaml = "pipeline:\n  name: ${PATH}\nnodes: []\n";
+        let err = parse_config_without_env(yaml).expect_err("must not read host PATH");
+        assert!(
+            matches!(err, ConfigError::EnvVar { ref var_name, .. } if var_name == "PATH"),
+            "expected ConfigError::EnvVar(PATH), got: {err:?}"
+        );
+
+        let with_default = "pipeline:\n  name: ${PATH:-fallback}\n\
+            nodes:\n  - type: source\n    name: src\n    config:\n      \
+            name: src\n      type: csv\n      path: input.csv\n      \
+            schema:\n        - { name: id, type: int }\n  - type: sink\n    \
+            name: out\n    input: src\n    config:\n      name: out\n      \
+            type: csv\n      path: output.csv\n";
+        let parsed = parse_config_without_env(with_default).expect("inline default should apply");
+        assert_eq!(parsed.pipeline.name, "fallback");
+    }
 }
 
 #[cfg(test)]
@@ -656,5 +723,29 @@ mod external_schema_tests {
             ),
             "load_config_from_str must run validate_config, not just parse"
         );
+    }
+
+    #[test]
+    fn interpolate_env_vars_handles_many_bare_dollars_linearly() {
+        let prefix = "$".repeat(50_000);
+        let input = format!("{prefix}${{{}}}{prefix}", "FOO_TEST_VAR");
+        let out =
+            interpolate_env_vars_with_metadata_using(&input, &[("FOO_TEST_VAR", "ok")], |_| {
+                Err(std::env::VarError::NotPresent)
+            })
+            .expect("interpolation should succeed");
+        // Every pair of '$' collapses to one '$'.
+        let half = "$".repeat(25_000);
+        assert_eq!(out.text, format!("{half}ok{half}"));
+
+        let spaced = "$ ".repeat(50_000);
+        let input_spaced = format!("{spaced}${{FOO_TEST_VAR}}");
+        let out_spaced = interpolate_env_vars_with_metadata_using(
+            &input_spaced,
+            &[("FOO_TEST_VAR", "ok")],
+            |_| Err(std::env::VarError::NotPresent),
+        )
+        .expect("spaced bare '$' interpolation should succeed");
+        assert_eq!(out_spaced.text, format!("{spaced}ok"));
     }
 }

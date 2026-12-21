@@ -61,18 +61,27 @@ pub(crate) fn recompute_aggregates(
         // the emit pass needs `&mut ctx` for both the aggregator and
         // the buffer slot. A failed retract here marks the aggregate
         // degraded and skips the emit pass.
-        let retract_ok = {
+        let retract_err = {
             let Some(retained) = ctx.relaxed_aggregator_states.get_mut(&agg_idx) else {
                 // No retained state — the aggregate either spilled
                 // (degrade path) or was never instantiated. Mark for
                 // degrade-fallback collateral handling in flush.
+                tracing::warn!(
+                    aggregate_index = agg_idx.index(),
+                    "relaxed aggregate has no retained state; degrading to strict-collateral DLQ"
+                );
                 degraded.push(agg_idx);
                 drain_node_buffer_slot(ctx, agg_idx);
                 continue;
             };
-            retract_and_refinalize(retained, new_retract_rows).is_ok()
+            retract_and_refinalize(retained, new_retract_rows).err()
         };
-        if !retract_ok {
+        if let Some(err) = retract_err {
+            tracing::warn!(
+                aggregate_index = agg_idx.index(),
+                error = %err,
+                "relaxed aggregate retract failed; degrading to strict-collateral DLQ"
+            );
             degraded.push(agg_idx);
             drain_node_buffer_slot(ctx, agg_idx);
             drop_retained_aggregator(ctx, agg_idx);
@@ -83,7 +92,12 @@ pub(crate) fn recompute_aggregates(
             Ok(emitted) => {
                 ctx.counters.retraction.groups_recomputed += emitted as u64;
             }
-            Err(_) => {
+            Err(err) => {
+                tracing::warn!(
+                    aggregate_index = agg_idx.index(),
+                    error = %err,
+                    "relaxed aggregate post-recompute emit failed; degrading to strict-collateral DLQ"
+                );
                 degraded.push(agg_idx);
                 drain_node_buffer_slot(ctx, agg_idx);
                 drop_retained_aggregator(ctx, agg_idx);
@@ -91,6 +105,13 @@ pub(crate) fn recompute_aggregates(
         }
     }
 
+    for &agg_idx in &degraded {
+        let logical_node = ctx
+            .qualified_node_name(current_dag.graph[agg_idx].name())
+            .into_owned();
+        ctx.operator_signal_carry
+            .close_failed_one(crate::telemetry::OperatorKind::Aggregate, &logical_node);
+    }
     ctx.counters.retraction.degrade_fallback_count += degraded.len() as u64;
     ctx.relaxed_aggregator_degrade.extend(degraded);
     Ok(())
@@ -125,9 +146,9 @@ fn retract_and_refinalize(
         if let Err(e) = retained.aggregator.retract_row(source_row) {
             // Wide-net no-op: the orchestrator hands every relaxed-CK
             // aggregate every newly-failed source row, so an aggregate
-            // that didn't ingest this row reports `not found` — that's
+            // that didn't ingest this row reports `RowNotFound` — that's
             // expected, not an error.
-            if matches!(e, HashAggError::Spill(ref msg) if msg.contains("not found")) {
+            if matches!(e, HashAggError::RowNotFound(_)) {
                 continue;
             }
             return Err(e);
@@ -251,5 +272,11 @@ pub(crate) fn emit_post_recompute(
         // aggregate output.
         HashAggError::Spill(format!("post-recompute node-buffer admission: {e}"))
     })?;
+    let logical_node = ctx.qualified_node_name(&agg_name).into_owned();
+    ctx.operator_signal_carry.update_records(
+        crate::telemetry::OperatorKind::Aggregate,
+        &logical_node,
+        emitted as u64,
+    );
     Ok(emitted)
 }

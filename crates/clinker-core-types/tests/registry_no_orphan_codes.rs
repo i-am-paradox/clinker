@@ -52,10 +52,19 @@ fn retired_terminal_spelling_has_one_reserved_descriptor() {
         .iter()
         .filter(|entry| entry.lifecycle == DiagnosticLifecycle::RetiredReserved)
         .collect();
+    let mut codes: Vec<_> = rows.iter().map(|entry| entry.code).collect();
+    codes.sort_unstable();
 
-    assert_eq!(rows.len(), 1, "a retired code cannot be silently reused");
-    let entry = rows[0];
-    assert_eq!(entry.code, "E376");
+    assert_eq!(
+        codes,
+        vec!["E214", "E215", "E221", "E376", "W100"],
+        "retired codes cannot be silently reused or added without updating this list"
+    );
+    let entry = rows
+        .iter()
+        .copied()
+        .find(|entry| entry.code == "E376")
+        .expect("E376 must remain reserved");
     assert_eq!(entry.severity, Severity::Error);
     assert_eq!(entry.category, DiagnosticCategory::TerminalAuthoring);
     assert_eq!(entry.retry_advice, RetryAdvice::DoNotRetry);
@@ -421,13 +430,38 @@ fn every_detail_page_is_unique_registered_and_addressable() {
     let marker = "include_str!(\"../../../../docs/explain/";
     let mut table_codes = std::collections::BTreeSet::new();
 
-    for line in page_table.lines().filter(|line| line.contains(marker)) {
-        let code = line
+    let lines: Vec<&str> = page_table.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(after_marker) = line.split_once(marker).map(|(_, rest)| rest) else {
+            continue;
+        };
+        let file_stem = after_marker
+            .split_once(".md\")")
+            .map(|(stem, _)| stem)
+            .expect("detail-page include_str! ends with .md\")");
+        let code = if let Some(inline_code) = line
             .trim()
             .strip_prefix("(\"")
             .and_then(|rest| rest.split_once("\""))
             .map(|(code, _)| code)
-            .expect("detail-page row starts with a code literal");
+        {
+            inline_code
+        } else {
+            let prev = lines[..idx]
+                .iter()
+                .rev()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .expect("wrapped detail-page row has preceding code literal");
+            prev.strip_prefix('"')
+                .and_then(|rest| rest.split_once('"'))
+                .map(|(code, _)| code)
+                .expect("detail-page row starts with a code literal")
+        };
+        assert_eq!(
+            code, file_stem,
+            "detail-page code literal {code} does not match file {file_stem}.md"
+        );
         assert!(
             table_codes.insert(code.to_owned()),
             "duplicate detail-page registration for {code}"
