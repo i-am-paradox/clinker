@@ -198,7 +198,14 @@ fn multitenant_readme_resolve_explain_and_lint_commands_succeed() {
     // `channels group members` and `channels lint`
     let members = run_cmd(
         &dir,
-        &["channels", "group", "members", "enterprise", "--base-dir", "."],
+        &[
+            "channels",
+            "group",
+            "members",
+            "enterprise",
+            "--base-dir",
+            ".",
+        ],
     );
     let members_stdout = String::from_utf8_lossy(&members.stdout);
     assert!(
@@ -222,7 +229,10 @@ fn multitenant_run_variants_produce_distinct_documented_outputs() {
     std::fs::create_dir_all(ws.join("output")).expect("create output dir");
 
     let variants: &[(&str, &[&str])] = &[
-        ("base", &["run", "pipeline/order_fulfillment.yaml", "--base-dir", "."]),
+        (
+            "base",
+            &["run", "pipeline/order_fulfillment.yaml", "--base-dir", "."],
+        ),
         (
             "globex",
             &[
