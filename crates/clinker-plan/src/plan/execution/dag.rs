@@ -1268,6 +1268,8 @@ mod port_tag_guard_tests {
             signature_path: std::path::PathBuf::from("compositions/test.comp.yaml"),
             semantic_name: "test".to_string(),
             semantic_digest: [0; 32],
+            #[cfg(feature = "debugger")]
+            replay_material: None,
             resource_bindings: indexmap::IndexMap::new(),
             source_instances: Vec::new(),
             graph: body_graph,
@@ -1278,6 +1280,7 @@ mod port_tag_guard_tests {
             node_input_refs: HashMap::new(),
             output_port_rows: indexmap::IndexMap::new(),
             output_port_to_node_idx: indexmap::IndexMap::new(),
+            output_port_refs: indexmap::IndexMap::new(),
             input_port_rows: indexmap::IndexMap::new(),
             nested_body_ids: Vec::new(),
             body_indices_to_build: Vec::new(),

@@ -13,11 +13,15 @@
 //! (filter / join / group-by / sort / conditional), tracing through composition
 //! bodies to true source columns.
 //! Envelope (`$doc`) reads are traced too — as DIRECT lineage on the originating
-//! source for value-carrying reads, and as INDIRECT influence for reads in a
-//! route / cull / combine predicate; see that module's documented limitations for
+//! source for value-carrying reads, and as INDIRECT influence for reads in
+//! route, cull or join predicates and inline filters. See the builder docs for
 //! the cases still out of scope. The [`emit`] module assembles a built lineage into
 //! run events ready for [`openlineage::write_ndjson`] from one caller-owned,
 //! immutable lifecycle snapshot.
+//!
+//! Editors can query [variable_lineage] separately. It reports typed pipeline
+//! declarations, lexical reads, and possible downstream impacts. Configuration
+//! values and variable identities never become synthetic dataset fields.
 //!
 //! The model is pinned to OpenLineage core spec `2-0-2` and the
 //! `ColumnLineageDatasetFacet` `1-2-0`. No general-purpose Rust OpenLineage client
@@ -32,6 +36,9 @@ pub mod emit;
 pub mod logical_identity;
 pub mod openlineage;
 
+pub use builder::variables::{
+    VariableImpact, VariableLineage, VariableRead, VariableRole, VariableUse, variable_lineage,
+};
 pub use builder::{
     OutputColumnLineage, PlanColumnLineage, column_lineage_external,
     column_lineage_local_diagnostic_paths,

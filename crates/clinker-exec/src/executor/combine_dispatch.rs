@@ -283,7 +283,7 @@ where
             OutputOrderPromise::Unordered,
         )?;
         use crate::executor::combine::CombineResolverMapping;
-        use crate::pipeline::combine::{CombineHashTable, KeyExtractor};
+        use crate::pipeline::combine::CombineHashTable;
         use crate::pipeline::grace_hash::{GraceHashExec, execute_combine_grace_hash};
         use crate::pipeline::iejoin::{IEJoinExec, execute_combine_iejoin};
         use crate::pipeline::sort_merge_join::{SortMergeExec, execute_combine_sort_merge};
@@ -616,45 +616,8 @@ where
         // `c`); the executor accepts any non-build
         // qualifier as probe-side and routes its lookup
         // through the resolver mapping below.
-        let mut build_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
-        let mut probe_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
-        for eq in &decomposed.equalities {
-            let (build_expr, build_prog, probe_expr, probe_prog) =
-                if eq.left_input.as_ref() == build_qualifier.as_str() {
-                    (
-                        eq.left_expr.clone(),
-                        Arc::clone(&eq.left_program),
-                        eq.right_expr.clone(),
-                        Arc::clone(&eq.right_program),
-                    )
-                } else if eq.right_input.as_ref() == build_qualifier.as_str() {
-                    (
-                        eq.right_expr.clone(),
-                        Arc::clone(&eq.right_program),
-                        eq.left_expr.clone(),
-                        Arc::clone(&eq.left_program),
-                    )
-                } else {
-                    // Neither side matches the build
-                    // qualifier — the plan-time
-                    // decomposition placed a foreign
-                    // conjunct into `equalities`. Planner
-                    // bug.
-                    return Err(PipelineError::PlanMismatch {
-                        op: "combine",
-                        node: name.clone(),
-                        detail: format!(
-                            "equality conjunct has qualifiers ({}, {}); \
-                                 neither matches build qualifier {build_qualifier:?}",
-                            eq.left_input, eq.right_input,
-                        ),
-                    });
-                };
-            build_progs.push((build_prog, build_expr));
-            probe_progs.push((probe_prog, probe_expr));
-        }
-        let build_extractor = KeyExtractor::new(build_progs);
-        let probe_extractor = KeyExtractor::new(probe_progs);
+        let (build_extractor, probe_extractor) =
+            key_extractors(decomposed, &build_qualifier, name)?;
 
         // Resolver mapping is built once and reused for
         // every probe iteration below. The `(side, u32)`
@@ -1916,10 +1879,51 @@ impl ProbeFailure {
     }
 }
 
+// Finite previews charge each output before retaining it. A driver can
+// match many build records, so a post-driver limit would arrive too late.
+trait ProbeRows {
+    // Only a proven miss reaches apply_on_miss. A body filter can also
+    // leave the output empty, so the preview must observe that decision.
+    #[cfg(feature = "debugger")]
+    fn missed(&mut self) {}
+
+    // Only the matched body has a lookup parent. A null-filled miss
+    // or a failed residual must never produce a relationship.
+    #[cfg(feature = "debugger")]
+    fn filtered_match(&mut self, _index: Self::BuildIndex) {}
+
+    // Live dispatch pays no per-match storage for debugger event positions.
+    type BuildIndex: Copy;
+    fn build_index(&self, index: usize) -> Self::BuildIndex;
+    // Live dispatch only needs the driver. The preview sink also records
+    // the build source selected by the kernel after residual and body checks.
+    fn matched(
+        &mut self,
+        row: (Record, crate::executor::SourceRowId),
+        _lookup: crate::executor::SourceRowId,
+        _index: Self::BuildIndex,
+    ) -> Result<(), PipelineError> {
+        self.emit(row)
+    }
+    fn len(&self) -> usize;
+    fn emit(&mut self, row: (Record, crate::executor::SourceRowId)) -> Result<(), PipelineError>;
+}
+impl ProbeRows for Vec<(Record, crate::executor::SourceRowId)> {
+    type BuildIndex = ();
+    fn build_index(&self, _: usize) {}
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn emit(&mut self, row: (Record, crate::executor::SourceRowId)) -> Result<(), PipelineError> {
+        self.push(row);
+        Ok(())
+    }
+}
+
 /// Where [`CombineProbeKernel::probe_row`] puts what one driver produced:
 /// its output rows, its recoverable failures, and its skip counts.
-struct ProbeSink<'a> {
-    rows: &'a mut Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+struct ProbeSink<'a, R> {
+    rows: &'a mut R,
     failures: &'a mut Vec<ProbeFailure>,
     counters: &'a mut ProbeCounters,
 }
@@ -2032,7 +2036,7 @@ impl CombineProbeKernel<'_> {
         eval_ctx: &cxl::eval::EvalContext<'_>,
         probe_record: &Record,
         rn: crate::executor::stream_event::SourceRowId,
-        sink: ProbeSink<'_>,
+        sink: ProbeSink<'_, impl ProbeRows>,
     ) -> Result<(), PipelineError> {
         use crate::executor::combine::CombineResolver;
         use clinker_plan::config::pipeline_node::OnMiss;
@@ -2042,6 +2046,8 @@ impl CombineProbeKernel<'_> {
             counters,
         } = sink;
         let name = self.name;
+        #[cfg(feature = "debugger")]
+        out.missed();
         match self.on_miss {
             OnMiss::Skip => Ok(()),
             OnMiss::Error => Err(PipelineError::CombineMissingMatch {
@@ -2077,7 +2083,7 @@ impl CombineProbeKernel<'_> {
                             let _ = rec.set_record_var(&k, v);
                         }
                         self.check_output_cap(out.len())?;
-                        out.push((rec, rn));
+                        out.emit((rec, rn))?;
                         Ok(())
                     }
                     Ok(EvalResult::Skip(SkipReason::Filtered)) => {
@@ -2136,7 +2142,7 @@ impl CombineProbeKernel<'_> {
         probe_record: &Record,
         rn: crate::executor::stream_event::SourceRowId,
         probe_keys_buf: &mut Vec<Value>,
-        sink: ProbeSink<'_>,
+        sink: ProbeSink<'_, impl ProbeRows>,
     ) -> Result<(), PipelineError> {
         let ProbeSink {
             rows: out,
@@ -2275,7 +2281,7 @@ impl CombineProbeKernel<'_> {
                     Value::Array(OwnedValues::from_vec(arr)),
                 );
                 self.check_output_cap(out.len())?;
-                out.push((rec, rn));
+                out.emit((rec, rn))?;
                 Ok(())
             }
 
@@ -2283,9 +2289,8 @@ impl CombineProbeKernel<'_> {
                 // Residual pass. Clone each true candidate's build record
                 // before dropping the iterator so the body evaluator borrow
                 // doesn't alias the hash-table borrow.
-                let mut scan: DriverScan<MatchedBuildFailure, ProbeFailure> =
-                    DriverScan::new(self.match_mode);
-                let mut taken: Vec<MatchedBuildFailure> = Vec::new();
+                let mut scan: DriverScan<_, ProbeFailure> = DriverScan::new(self.match_mode);
+                let mut taken = Vec::new();
                 let probe_iter = self.hash_table.probe(probe_keys_buf);
                 // The table yields a key's candidates in build arrival order,
                 // so the walk position is the candidate order and a `first`
@@ -2303,15 +2308,17 @@ impl CombineProbeKernel<'_> {
                         candidate.record,
                     )? {
                         PredicateOutcome::True => {
-                            let admit = scan.observe_true(order, || MatchedBuildFailure {
-                                record: candidate.record.clone(),
-                                row,
-                            });
-                            if let Admit::Take = admit {
-                                taken.push(MatchedBuildFailure {
-                                    record: candidate.record.clone(),
-                                    row,
-                                });
+                            let matched = || {
+                                (
+                                    MatchedBuildFailure {
+                                        record: candidate.record.clone(),
+                                        row,
+                                    },
+                                    out.build_index(candidate.index),
+                                )
+                            };
+                            if let Admit::Take = scan.observe_true(order, matched) {
+                                taken.push(matched());
                             }
                         }
                         PredicateOutcome::NotTrue => {}
@@ -2364,7 +2371,7 @@ impl CombineProbeKernel<'_> {
 
                 if let Some(body) = self.body_program.as_ref() {
                     let mut evaluator = ProgramEvaluator::new(Arc::clone(body), false);
-                    for matched in &matched_records {
+                    for (matched, index) in &matched_records {
                         let resolver = CombineResolver::new(
                             self.resolver_mapping,
                             probe_record,
@@ -2392,9 +2399,13 @@ impl CombineProbeKernel<'_> {
                                     self.propagate_ck,
                                 );
                                 self.check_output_cap(out.len())?;
-                                out.push((rec, rn));
+                                out.matched((rec, rn), matched.row, *index)?;
                             }
-                            Ok(EvalResult::Skip(SkipReason::Filtered)) => counters.filtered += 1,
+                            Ok(EvalResult::Skip(SkipReason::Filtered)) => {
+                                #[cfg(feature = "debugger")]
+                                out.filtered_match(*index);
+                                counters.filtered += 1;
+                            }
                             Ok(EvalResult::Skip(SkipReason::Duplicate)) => counters.distinct += 1,
                             Ok(EvalResult::EmitMany { .. }) => {
                                 return Err(PipelineError::PlanMismatch {
@@ -2437,7 +2448,7 @@ impl CombineProbeKernel<'_> {
                                 detail: "synthetic combine step has no output schema; decomposition pass did not run"
                                     .to_string(),
                             })?;
-                    for matched in &matched_records {
+                    for (matched, index) in &matched_records {
                         let mut values: Vec<Value> =
                             Vec::with_capacity(target_schema.column_count());
                         values.extend(probe_record.values().iter().cloned());
@@ -2455,7 +2466,7 @@ impl CombineProbeKernel<'_> {
                         }
                         let rec = Record::new(target_schema.clone(), values);
                         self.check_output_cap(out.len())?;
-                        out.push((rec, rn));
+                        out.matched((rec, rn), matched.row, *index)?;
                     }
                     Ok(())
                 }
@@ -3252,3 +3263,61 @@ mod probe_failure_charge_tests {
         );
     }
 }
+
+fn key_extractors(
+    decomposed: &clinker_plan::plan::combine::DecomposedPredicate,
+    build_qualifier: &str,
+    name: &str,
+) -> Result<
+    (
+        crate::pipeline::combine::KeyExtractor,
+        crate::pipeline::combine::KeyExtractor,
+    ),
+    PipelineError,
+> {
+    use crate::pipeline::combine::KeyExtractor;
+    let mut build_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
+    let mut probe_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
+    for eq in &decomposed.equalities {
+        let (build_expr, build_prog, probe_expr, probe_prog) =
+            if eq.left_input.as_ref() == build_qualifier {
+                (
+                    eq.left_expr.clone(),
+                    Arc::clone(&eq.left_program),
+                    eq.right_expr.clone(),
+                    Arc::clone(&eq.right_program),
+                )
+            } else if eq.right_input.as_ref() == build_qualifier {
+                (
+                    eq.right_expr.clone(),
+                    Arc::clone(&eq.right_program),
+                    eq.left_expr.clone(),
+                    Arc::clone(&eq.left_program),
+                )
+            } else {
+                // Neither side matches the build
+                // qualifier — the plan-time
+                // decomposition placed a foreign
+                // conjunct into `equalities`. Planner
+                // bug.
+                return Err(PipelineError::PlanMismatch {
+                    op: "combine",
+                    node: name.to_owned(),
+                    detail: format!(
+                        "equality conjunct has qualifiers ({}, {}); \
+                                 neither matches build qualifier {build_qualifier:?}",
+                        eq.left_input, eq.right_input,
+                    ),
+                });
+            };
+        build_progs.push((build_prog, build_expr));
+        probe_progs.push((probe_prog, probe_expr));
+    }
+    let build_extractor = KeyExtractor::new(build_progs);
+    let probe_extractor = KeyExtractor::new(probe_progs);
+
+    Ok((build_extractor, probe_extractor))
+}
+
+#[cfg(feature = "debugger")]
+pub(crate) mod preview;

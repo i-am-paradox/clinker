@@ -22,6 +22,56 @@ bounded delivery worker described below. That worker owns only the selected
 file or stdout sink; it does not share the OTLP Collector worker or its memory
 arena.
 
+## Pipeline variables
+
+Editors can use the Rust query `clinker_lineage::variable_lineage` to find
+references to `$vars` in the selected pipeline. A threshold may choose a
+branch or contribute to the value of an emitted comparison. The query reports
+possible dependencies and flags gaps in coverage. Both OpenLineage emission
+modes keep configuration variables out of dataset columns.
+
+For example, a Reshape rule can test `$vars.minimum` and add `$vars.fee` to
+`amount`. The minimum controls the rule. The fee can change the amount and
+follow it through an Envelope to a sink. A header field also named `amount`
+does not contribute to the body column merely because the names match.
+Header and footer effects may have incomplete coverage.
+
+A variable used to build a `distinct by` key controls which rows survive.
+Bare `distinct` considers the whole input row and ignores local bindings.
+For an analytic window with no explicit source or lookup, partition and
+sort keys can influence the step. Window coverage remains incomplete
+because the query cannot determine which rows contributed to each result.
+
+In an aggregate, grouping and filtering control which rows contribute.
+If the pipeline also emits a grouping key, the key can carry a variable
+into that field. A sum follows its input expression. A row count such as
+`count(*)` has no input column even when a variable changes group membership.
+
+Cull reports variables that influence grouping, within-group output order
+or a removal rule as controls on the step. The ordering key controls how
+rows are written. Removal predicates still see arrival order. A copied
+column retains its own value dependencies on both outputs.
+
+If a variable supplies a column tested by a Route inside a composition, the
+editor query reports a control dependency on that Route. For example, a fee
+may contribute to a price and the price may decide which branch receives an
+order. Testing the price does not make the fee a value input to every field
+of that order.
+
+A composition can expose a Route branch directly. The editor query keeps the
+variable dependencies on the declared branch, but marks its consumer as
+incomplete because the executor cannot collect that named branch directly.
+To carry the dependencies through the call, read the branch in a transform
+and expose the transform output. This affects editor evidence only.
+
+When a composition has several outputs, a plain input such as
+`input: split` takes the first declared output. Reordering the outputs
+can change which variable supplies a field at the sink. This also applies
+when one nested call passes its result to another through a plain binding
+such as `inputs: {value: split}`. If two ports share
+that terminal or a named reference loses its port during compilation,
+the editor reports incomplete coverage.
+
 ## Dataset identity preflight
 
 Both flags require an explicit `[observability.lineage]` identity policy in the
@@ -313,7 +363,8 @@ Because `--lineage` reads no data, it runs instantly and works on a pipeline who
 
 Lineage is derived from the compiled plan, so a few constructs are approximated:
 
-- A column-grain `$doc` read is traced as DIRECT lineage (see [`fields`](#reading-the-columnlineage-facet) above) in a transform projection, a combine body, a composition body, and an **aggregate** emit, attributed only to a source whose envelope declares the section. A `$doc` read in an **influence predicate** -- a route condition, a cull `drop_group_when`, or a combine `where` -- is surfaced as INDIRECT influence (`FILTER` for route and cull, `JOIN` for combine). Two `$doc` cases remain uncovered: a whole-section **envelope echo** (an output header/footer regenerated from a source document section, with no output column or expression); and any `$doc` reference in a **Reshape** rule, which the compiler rejects outright (Reshape re-runs its rules after a per-group spill that drops envelope context), so there is no Reshape envelope lineage to produce.
+- A `$doc` field used in a transform, combine, composition or aggregate output contributes DIRECT lineage only from an input whose envelope declares that section. A route condition, a cull decision or an inline CXL filter contributes INDIRECT `FILTER` influence. A combine `where` predicate contributes INDIRECT `JOIN` influence. Whole-section envelope echoes have no output expression to trace. Reshape rules cannot reference `$doc` because a group spill drops envelope context.
 - A **match: collect** combine declared without a projection body produces coarse column lineage: each collected column derives (as `TRANSFORMATION`) from *every* build-side column, because there is no body expression to pin the exact source column.
-- INDIRECT influence covers route/cull predicates, join keys, aggregate grouping, and correlation sort over **record columns** (and `$doc` envelope terms in route/cull/combine predicates, as above). An aggregate's pre-aggregation row `filter`, a transform-inline `filter`, and Reshape `order_by` / `partition_by` are not (yet) attributed as influence.
+- A field may have several roles. Inline filters in Transform, Combine and Aggregate determine which rows survive. In a join, a field used only by the body filter has a different role from a match key. For an aggregate that filters on `active`, groups by `region` and sums `amount`, the dataset records `active` as `FILTER` and `region` as `GROUP_BY`. The sum records `amount` as a DIRECT `AGGREGATION` input. Static lineage cannot say which individual rows passed the filter.
+- Correlation sort contributes `SORT` influence. For Reshape and Cull, `partition_by` contributes `GROUP_BY` and `order_by` contributes `SORT`. Reshape rule guards also contribute `CONDITIONAL`.
 - Constant and `count(*)` columns (which have no source input) are omitted from `fields`; engine-stamped columns (`$ck.*`, `$meta.*`, `$source.*`) are skipped, mirroring the default writer.

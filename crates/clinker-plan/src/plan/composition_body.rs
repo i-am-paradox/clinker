@@ -13,6 +13,16 @@ use crate::config::composition::ResourceBinding;
 use super::deferred_region::{DeferredRegion, ParentContinuation};
 use super::execution::{CompiledSourceInstance, PlanEdge, PlanNode};
 
+/// Per-call fingerprints for checked debugger replay after composition binding.
+#[cfg(feature = "debugger")]
+#[derive(Debug, Clone)]
+pub struct ReplayMaterial {
+    pub(crate) signature: [u8; 32],
+    pub(crate) nodes: IndexMap<String, [u8; 32]>,
+    pub(crate) field_roles:
+        IndexMap<String, std::collections::BTreeMap<String, clinker_format::FieldRole>>,
+}
+
 /// Opaque handle into `CompileArtifacts.composition_bodies`. Each
 /// `PipelineNode::Composition` in `CompiledPlan` carries one of these
 /// pointing at its bound body.
@@ -116,6 +126,10 @@ pub struct BoundBody {
     /// of one file differ here when a channel patched one of them.
     pub semantic_digest: [u8; 32],
 
+    /// Absent when the debugger cannot identify every authored operator.
+    #[cfg(feature = "debugger")]
+    pub replay_material: Option<Box<ReplayMaterial>>,
+
     /// Secret-free logical resource bindings for this call site.
     ///
     /// Each binding keeps all attempted overlay layers plus the winner so
@@ -185,6 +199,12 @@ pub struct BoundBody {
     /// the typed Row): the row drives schema propagation; this map
     /// drives runtime record movement.
     pub output_port_to_node_idx: IndexMap<String, NodeIndex>,
+
+    /// Original internal reference for each bound output in declaration order.
+    /// Two aliases can share a producer and row type but select different
+    /// groups (for example, `screen.main` and `screen.excluded`). This is
+    /// authoring evidence, not a guarantee of runtime port delivery.
+    pub output_port_refs: IndexMap<String, String>,
 
     /// Each input port's vocabulary: the columns its `schema:` declares,
     /// with their declared types, as `tail: Open(fresh_tail)`. Nothing binds
@@ -264,6 +284,8 @@ impl BoundBody {
             signature_path,
             semantic_name: String::new(),
             semantic_digest: [0; 32],
+            #[cfg(feature = "debugger")]
+            replay_material: None,
             resource_bindings: IndexMap::new(),
             source_instances: Vec::new(),
             graph: DiGraph::new(),
@@ -274,6 +296,7 @@ impl BoundBody {
             node_input_refs: HashMap::new(),
             output_port_rows: IndexMap::new(),
             output_port_to_node_idx: IndexMap::new(),
+            output_port_refs: IndexMap::new(),
             input_port_rows: IndexMap::new(),
             nested_body_ids: Vec::new(),
             body_indices_to_build: Vec::new(),

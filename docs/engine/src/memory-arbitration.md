@@ -562,6 +562,7 @@ Each registered consumer carries two parameters the active policy reads: a **spi
 |----------------|------------------|---------------------|
 | `node_buffers` slot (inter-stage buffer) | 0 | false |
 | rows parked for a deferred (relaxed-key) consumer | 0 | false |
+| private debugger transcript | 0 | false |
 | output staging (writer resources) | 0 | false |
 | grace-hash Combine | 10 | false |
 | Reshape | 15 | false |
@@ -576,6 +577,8 @@ Each registered consumer carries two parameters the active policy reads: a **spi
 | transient scan materialization | last | false |
 | window arena | last | false |
 | document dead-letter state | 0 while it holds resident rows, else last | false |
+
+The finite debugger uses a compact first page for a Reshape or Cull partition whose first encoded frame fits in 232 bytes. This keeps a one-record partition from reserving a full page. When that page fills, the remaining bytes of the current frame can use one intermediate page if they fit in 744 bytes. Further growth, larger first frames, appends to an already spilled partition and unpartitioned transcripts use a 4,072-byte payload. On 64-bit hosts the linked allocations occupy 256, 768 and 4,096 bytes respectively. All sizes use the same consumer and spill path. The ledger reserves the concrete allocation before growth and releases its actual size when the page is discarded. A group can still have resident directory, key and verification state after its payload spills.
 
 A consumer whose state cannot spill is listed as charged-only in `crates/clinker-exec/tests/memory_consumer_inventory.rs` with the approval that allows it, and a consumer only part of whose charge spills is listed in the partly-charged-only class with its approval. The document dead-letter state is in that class: its held rows spill, while its emitted-row ledgers and each failed document's verdict slot are charged and never spilled.
 
