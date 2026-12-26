@@ -9,8 +9,9 @@
 //! Both order non-null values by the one value order, [`clinker_record::order`],
 //! so the in-memory and the spilled path of every sort agree.
 //!
-//! Those comparators, and the group-key encoder of the streaming aggregate and
-//! the aggregate spill ([`SortKeyEncoder`]), read fields through
+//! Those comparators, the streaming aggregate's group-key encoder
+//! ([`SortKeyEncoder`]) and the hash aggregate's
+//! (`ResolvedSortKeys::encode_columns`) read fields through
 //! [`ResolvedSortKeys`], which resolves each field's column once against the
 //! schema the records carry and reads it by position; a record of another
 //! schema is read by name, with the same result. A holder whose records
@@ -296,6 +297,21 @@ impl ResolvedSortKeys {
         encode_fields_into(
             &self.fields,
             |field| self.value(record, by_position, field),
+            key,
+        );
+    }
+
+    /// Write into `key`, cleared first, what [`Self::encode_into`] writes for a
+    /// record holding `columns`, the leading columns of the resolved schema;
+    /// the columns after them read as absent.
+    pub(crate) fn encode_columns(&self, columns: &[Value], key: &mut Vec<u8>) {
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            self.fields.iter().for_each(|_| probe.record(true));
+        }
+        encode_fields_into(
+            &self.fields,
+            |field| field.index.and_then(|index| columns.get(index)),
             key,
         );
     }

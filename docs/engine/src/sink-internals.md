@@ -372,7 +372,7 @@ The streaming path is selected **automatically** — there is no opt-in setting.
 Every condition must hold for the producer-to-Sink streaming handoff to engage. Source exclusivity is a separate condition for the Source-to-Merge boundary: if it fails, the Merge inputs materialize even though an eligible Merge-to-Sink handoff may still stream.
 
 - The Sink has exactly **one incoming edge**.
-- Its producer is a supported linear producer: a Merge, fused Source-to-Transform, single-branch Route, streaming Aggregate, or an eligible streaming-output Combine strategy.
+- Its producer is a supported linear producer: a Source, a Merge, fused Source-to-Transform, single-branch Route, streaming Aggregate, or an eligible streaming-output Combine strategy.
 - The producer has **no other downstream consumer** besides this Sink, roots no node-anchored window arena, and satisfies its producer-specific streaming requirements.
 - The Sink is **not in the init-phase ancestor closure**.
 - The `SinkConfig` has **no `split:` block** — splitting writers manage their own file rotation lifecycle.
@@ -398,8 +398,8 @@ The bounded handoff channel between the producer and Sink (**256 events**) limit
 
 Counter behavior under the streaming path matches the buffered Sink arm **exactly**:
 
-- `records_written` increments once per successful `Writer::write_record` call.
-- `ok_count` counts distinct source `row_num`s reaching the Sink.
+- `records_written` increments once per record whose bytes the destination took. A writer gathers small records into one write of up to 8 KiB, so a record it accepted is counted when that write succeeds. A failed or cancelled delivery leaves its records uncounted.
+- `ok_count` counts distinct source rows delivered to at least one Sink.
 - `dlq_count` counts the Sink's own dead letters, its CSV `join_values`
   `on_conflict: error` collisions under `strategy: continue`, the same way in
   both arms; the arms
@@ -408,10 +408,12 @@ Counter behavior under the streaming path matches the buffered Sink arm **exactl
   funnel: it is counted, written into its bucket's staged DLQ file through
   the walk's DLQ writer, and checked against the rate ceilings (E315/E316)
   before the next record. The streaming arm's writer thread cannot reach the
-  run-scoped counters, so it keeps its collisions in a pending list, capped
-  at 65,536 entries (the cap fails the run with an internal error), and the
+  run-scoped counters, so it keeps its collisions in a `HeldDeadLetters`
+  store (up to 16 MiB in memory, the rest in spill files), and the
   walk pushes them through the same funnel, in arrival order, when it joins
-  the thread at the end of its producer's turn.
+  the thread at the end of its producer's turn. An Aggregate reading its input
+  on its own thread, and a hash Combine streaming its driver, hold the rows
+  they reject in the same kind of store.
 
 Stage metrics (`SchemaScan`, `Write`, `Projection`) accumulate into the same fields the buffered path uses. The walk folds the streaming task's per-task accounting back into the run-wide totals when it joins the Sink's thread at the end of its producer's turn, so a streaming run and a buffered run over the same input produce identical counter output.
 
@@ -442,7 +444,7 @@ beside a producer that finished is an engine defect (`PipelineError::Internal`).
 
 A Sink does not retain an unbounded private collection. Incremental paths hold
 at most the bounded handoff channel described above, plus, on the streaming
-arm, the capped collision list described under Counter semantics. Dead-letter
+arm, the held collisions described under Counter semantics. Dead-letter
 rows the Sink pushes are written through the run's DLQ writer, one fixed
 buffer per open DLQ file, and are not Sink state. Materialized producers
 charge their node buffer to the run-scoped memory authority, and an authored

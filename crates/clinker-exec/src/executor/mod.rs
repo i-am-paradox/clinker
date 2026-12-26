@@ -20,6 +20,7 @@ pub(crate) mod document_dlq;
 pub(crate) mod envelope;
 pub(crate) mod envelope_dispatch;
 pub(crate) mod extent_log;
+pub(crate) mod held_dead_letters;
 pub(crate) mod held_failure;
 mod ingest;
 pub(crate) mod invariant;
@@ -37,6 +38,7 @@ pub(crate) mod sink_dispatch;
 pub(crate) mod sort_dispatch;
 pub(crate) mod source_activation;
 pub(crate) mod source_dispatch;
+mod source_rows;
 pub mod source_stream;
 pub mod spill_purge;
 pub mod storage_validate;
@@ -48,6 +50,7 @@ pub(crate) mod time_window;
 pub(crate) mod transform;
 pub(crate) mod transform_dispatch;
 pub(crate) mod truncation_report;
+mod undelivered_rows;
 mod util;
 pub(crate) mod watermark;
 pub(crate) mod window_runtime;
@@ -92,8 +95,8 @@ pub(crate) use transform::{
 };
 use util::scheduled_pass_order;
 pub(crate) use util::{
-    build_arbitrator_from_config, copy_build_ck_columns, format_group_key, giant_group_error,
-    operator_memory_limit, record_with_emitted_fields, widen_record_to_schema,
+    EmittedLayout, build_arbitrator_from_config, copy_build_ck_columns, format_group_key,
+    giant_group_error, operator_memory_limit, widen_record_to_schema,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -285,10 +288,7 @@ struct DagExecResources {
     source_activation: Option<source_activation::SourceActivationController>,
     /// One live crossbeam `Receiver` per declared Source, drained by
     /// the Source dispatch arm.
-    source_records: HashMap<
-        String,
-        crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
-    >,
+    source_records: HashMap<String, crate::executor::source_stream::SourceReceiver>,
     /// Arbitrator registration for each declared Source's ingest-channel
     /// consumer, keyed by Source node name in lockstep with
     /// `source_records`. The dispatch arm that takes a source's receiver
@@ -1024,10 +1024,8 @@ impl PipelineExecutor {
         // receivers have drained.
         let reader_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::ReaderInit);
         let counters = PipelineCounters::default();
-        let mut source_records: HashMap<
-            String,
-            crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
-        > = HashMap::new();
+        let mut source_records: HashMap<String, crate::executor::source_stream::SourceReceiver> =
+            HashMap::new();
         let mut watermarks = crate::executor::watermark::PerSourceWatermarks::new();
         let mut ingest_handles: Vec<ingest::SourceWorker> =
             Vec::with_capacity(source_configs.len());
@@ -1203,7 +1201,9 @@ impl PipelineExecutor {
                         stream.set_kernel_pool(Arc::clone(&kernel_pool));
                         (stream, rx)
                     }
-                    None => crate::executor::source_stream::SourceIngestChannel::new(
+                    None => crate::executor::source_stream::SourceIngestChannel::for_source(
+                        src_cfg,
+                        &source_input,
                         crate::executor::source_stream::SourceIngestChannel::DEFAULT_CAPACITY,
                         source_consumer_handle.clone(),
                         source_id,
@@ -1856,6 +1856,17 @@ impl PipelineExecutor {
                 Arc<crate::pipeline::memory::ConsumerHandle>,
             ),
         > = HashMap::new();
+        let batch_size = config
+            .pipeline
+            .batch_size
+            .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
+        let dead_letter_run = held_dead_letters::HeldRowsRun {
+            arbitrator: Arc::clone(&memory_budget),
+            resources: allocation_resources.clone(),
+            spill_root_path: Arc::clone(&spill_root_path),
+            spill_compress: params.spill_compress,
+            batch_size,
+        };
         for spec in streaming_specs {
             let raw_writer = writers
                 .single
@@ -1867,8 +1878,7 @@ impl PipelineExecutor {
             // on the slow-writer / fast-merge end of the back-pressure
             // curve. Mirrors the Source ingest channel sizing (issue
             // #67) — the same bound paces both ends of the pipeline.
-            let (tx, rx) =
-                crossbeam_channel::bounded::<crate::executor::stream_hop::HopMessage>(256);
+            let (tx, rx) = crate::executor::stream_hop::hop_channel();
             let producer_idx = spec.producer_idx;
             let output_idx = spec.output_idx;
             let output_name = spec.output_name.clone();
@@ -1907,6 +1917,13 @@ impl PipelineExecutor {
                 allocation_resources: allocation_resources.clone(),
                 truncation_ledger: truncation_ledger.clone(),
                 failure_stop: failure_stop.clone(),
+                dead_letters: held_dead_letters::HeldDeadLetters::new(
+                    &output_name,
+                    clinker_core_types::dlq::DlqErrorCategory::MultiValueJoinCollision,
+                    DlqEntry::stage_output(&output_name),
+                    Arc::clone(&charge_handle),
+                    dead_letter_run.clone(),
+                ),
             };
             let writer_node = output_name.clone();
             let writer_end_name = output_name.clone();
@@ -1961,10 +1978,6 @@ impl PipelineExecutor {
             streaming_charge_consumers.insert(producer_idx, (charge_consumer_id, charge_handle));
         }
 
-        let batch_size = config
-            .pipeline
-            .batch_size
-            .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
         let parked_generations = std::rc::Rc::new(std::cell::RefCell::new(
             parked_generations::ParkedGenerations::new(
                 Arc::clone(&memory_budget),
@@ -2029,8 +2042,8 @@ impl PipelineExecutor {
             output_errors: Vec::new(),
             mapping_probes: BTreeMap::new(),
             truncation_ledger: truncation_ledger.clone(),
-            ok_source_rows: HashSet::new(),
-            ok_deliveries: HashSet::new(),
+            ok_source_rows: source_rows::SourceRowSet::default(),
+            ok_deliveries: source_rows::OutputDeliverySet::default(),
             records_emitted: 0,
             transform_timer: stage_metrics::CumulativeTimer::new(),
             route_timer: stage_metrics::CumulativeTimer::new(),

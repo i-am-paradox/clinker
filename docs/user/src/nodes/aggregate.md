@@ -109,6 +109,10 @@ The order has to survive every stage between the Source and the Aggregate. A Mer
 
 Hash aggregation works on unsorted input and is the safe default. It uses more memory but handles any data ordering. Memory-aware disk spill kicks in when RSS approaches the pipeline's `memory.limit`.
 
+Groups are written in ascending `group_by` order, comparing the fields in the order you list them, with nulls first. The order is the same on every run and does not depend on `memory.limit` or on whether the groups spilled. With a tumbling or hopping `time_window:`, this is the order within each window; [session windows](#session-windows) have an order of their own. When a file or other document boundary closes groups, it is the order within each document.
+
+This is the order in which rows leave the Aggregate, not always the order in the file. A later stage, such as an interleaving Merge, can still mix them. When a Source declares `correlation_key:`, the Sink gathers a hash Aggregate's rows by correlation group, so they usually land in another order there. Set `sort_order` on the Sink whenever the order of the file matters.
+
 ## Correlation-key interaction
 
 When a pipeline's sources declare `correlation_key:` fields, an aggregate behaves one of two ways depending on its `group_by`:
@@ -134,9 +138,10 @@ the pipeline with
 [**E156**](../ops/exit-codes.md#plan-time-diagnostic-codes).
 
 The engine emits user-declared columns only — window bounds do not
-appear in the output unless you compute and emit them yourself. The
-emit order is ascending `window_start` (deterministic), so output
-rows naturally group by window.
+appear in the output unless you compute and emit them yourself. Tumbling
+and hopping windows are emitted in ascending `window_start`, so output
+rows naturally group by window. Session windows are emitted key by key;
+see below. Both orders are the same on every run.
 
 ### Tumbling windows
 
@@ -251,6 +256,11 @@ u1,2
 consecutive gaps ≤ 10m). The 37-minute idle stretch exceeds `gap`,
 so 10:50 starts a fresh session that runs through 10:55. Two
 sessions, two output rows.
+
+All of one key's sessions are written together, earliest first. Keys
+follow a fixed internal order that is not always numeric or
+alphabetical: the integer `10` comes before `9`. The order is the same
+on every run.
 
 ### Allowed lateness
 
