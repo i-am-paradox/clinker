@@ -61,6 +61,35 @@ never reached can be told apart from one that handed on no rows. It is also show
 the records each step inside a composition hands on, one Route branch at a time,
 with the names of the calls around it. Runs from the command line are unchanged.
 
+### Fixed — a composition hands on its output
+
+An inequality join as the last step of a composition stopped the run once its
+rows went to disk. The run now finishes with the same rows as in memory.
+
+A step that is the output of a composition and that another step inside it reads
+too stopped every run. Both now get its rows.
+
+A Cull may be the output too, which also stopped every run: `out: keep` hands on
+the rows it keeps and `out: keep.gone` the ones it removes, where `gone` is its
+`removed_to`.
+
+### Fixed — lost and wrong rows behind an Aggregate with a `correlation_key`
+
+A pipeline whose source declares a `correlation_key` could finish with exit 0
+and wrong rows when a Cull or a Reshape followed an Aggregate. The Cull did not
+get the columns that only its rules read, so it dropped every group. The Reshape
+did not change the rows its `when` names. This happened inside a composition,
+behind the call of one, and also without a composition when the Sink left out
+the column in question. Both steps now get all the columns. **Check the output
+of such pipelines:** earlier runs gave no error.
+
+Other steps behind such an Aggregate stopped with `E314` or found no rows for the
+same reason: a Route, a Combine whose `where` reads a column it does not emit
+(written in the pipeline too), or a Sink reading the call. They now run. An
+Aggregate followed only by Transforms still stops with `E314` when the Sink
+leaves out a column that passes through them, in a composition or not; name that
+column in the Transform's `cxl`, for example `emit least = least`.
+
 ### Changed — rejected rows name the composition call
 
 **Breaking:** for a Transform or Combine inside a composition, `_cxl_dlq_stage`
@@ -97,11 +126,9 @@ now writes only the columns the node behind the composition's first output
 port emits, as it does after the same nodes written inline; before, it wrote
 every column the call passed on. Some shapes are still not equivalent: a call
 carries only the rows of its composition's first output port, so a composition
-whose output reads a Route, one with several output ports, and a Cull's
-`removed_to` rows differ from the same nodes inline
-([#1315](https://github.com/rustpunk/clinker/issues/1315)); and an Aggregate
-inside a composition fed by a source that declares a `correlation_key` stops
-with `E314` where the inline Aggregate runs. Columns the port does not declare pass through the composition in the
+whose output reads a Route and one with several output ports differ from the
+same nodes inline
+([#1315](https://github.com/rustpunk/clinker/issues/1315)). Columns the port does not declare pass through the composition in the
 caller's position, so a call fed by a Transform that adds a column runs and
 writes that column.
 
