@@ -101,7 +101,7 @@ The `strategy:` field controls how aggregation is executed:
 
 ### When to use streaming
 
-The optimizer chooses streaming aggregation automatically when the Aggregate's input is still sorted and the first fields of that order are exactly the `group_by` fields, in any order: take as many fields from the front of the order as there are `group_by` fields, and they must be the same set. Order `[department, day]` streams `group_by: [department]` and `group_by: [day, department]`, but not `group_by: [day]`. An Aggregate with no `group_by` always streams. Use `strategy: streaming` as an explicit assertion -- it turns a silent fallback to hash aggregation into a compile error (`CXL0419`), which is useful for catching sort-order regressions.
+The optimizer chooses streaming aggregation automatically when the Aggregate's input is still sorted and the first fields of that order are exactly the `group_by` fields, in any order: take as many fields from the front of the order as there are `group_by` fields, and they must be the same set. Order `[department, day]` streams `group_by: [department]` and `group_by: [day, department]`, but not `group_by: [day]`. An Aggregate with no `group_by` always streams. An Aggregate whose `group_by` leaves out a field of a [`correlation_key`](#correlation-key-interaction) never does. Use `strategy: streaming` as an explicit assertion -- it turns a silent fallback to hash aggregation into a compile error (`CXL0419`), which is useful for catching sort-order regressions.
 
 The order has to survive every stage between the Source and the Aggregate. A Merge, a Combine, a Reshape or Cull, `distinct`, and a Transform that writes one of the sort fields all drop it. Writing a field back unchanged counts: `emit department = department` drops an order on `department`. A Transform carries every input field through, so there is no need to emit sort fields. The [sort order explainer](sort-order-explainer.html) lets you build a chain and see where the order holds.
 
@@ -109,12 +109,20 @@ The order has to survive every stage between the Source and the Aggregate. A Mer
 
 Hash aggregation works on unsorted input and is the safe default. It uses more memory but handles any data ordering. Memory-aware disk spill kicks in when RSS approaches the pipeline's `memory.limit`.
 
+### The order groups are written in
+
+A hash Aggregate writes its groups in ascending `group_by` order, comparing the fields in the order you list them, with nulls first. The order is the same on every run and does not depend on `memory.limit` or on whether the groups spilled. With a tumbling or hopping `time_window:`, this is the order within each window; [session windows](#session-windows) have an order of their own. When a file or other document boundary closes groups, it is the order within each document.
+
+A streaming Aggregate writes its groups in the order of its input: the fields, directions and null placement of the `sort_order` that let it stream. With `sort_order: [{ field: day, order: desc }, { field: department }]` and `group_by: [department, day]`, the newest day comes first and `department` ascends within each day. An Aggregate with `strategy: auto` can therefore write its groups in another order once its Source declares a `sort_order`.
+
+This is the order in which rows leave the Aggregate, not always the order in the file. A later stage, such as an interleaving Merge, can still mix them. When a Source declares `correlation_key:`, the Sink gathers a hash Aggregate's rows by correlation group, so they usually land in another order there. Set `sort_order` on the Sink whenever the order of the file matters.
+
 ## Correlation-key interaction
 
 When a pipeline's sources declare `correlation_key:` fields, an aggregate behaves one of two ways depending on its `group_by`:
 
 - **`group_by` covers the correlation key** — if any record in a group fails, the whole group (including the aggregate output row) is sent to the DLQ.
-- **`group_by` omits a correlation-key field** — only the failing records are dropped and the affected groups are recomputed, so the surviving rows still produce a correct aggregate.
+- **`group_by` omits a correlation-key field**, also when it lists some fields of a key of several, or no field at all — only the failing records are dropped and the affected groups are recomputed, so the surviving rows still produce a correct aggregate.
 
 You do not configure this; the engine picks the behavior from your `group_by`. The one restriction is that the second case cannot be combined with `strategy: streaming`. See [Correlation Keys](../pipelines/correlation-keys.md#aggregate-interaction) for the full rules.
 
@@ -134,9 +142,10 @@ the pipeline with
 [**E156**](../ops/exit-codes.md#plan-time-diagnostic-codes).
 
 The engine emits user-declared columns only — window bounds do not
-appear in the output unless you compute and emit them yourself. The
-emit order is ascending `window_start` (deterministic), so output
-rows naturally group by window.
+appear in the output unless you compute and emit them yourself. Tumbling
+and hopping windows are emitted in ascending `window_start`, so output
+rows naturally group by window. Session windows are emitted key by key;
+see below. Both orders are the same on every run.
 
 ### Tumbling windows
 
@@ -251,6 +260,11 @@ u1,2
 consecutive gaps ≤ 10m). The 37-minute idle stretch exceeds `gap`,
 so 10:50 starts a fresh session that runs through 10:55. Two
 sessions, two output rows.
+
+All of one key's sessions are written together, earliest first. Keys
+follow a fixed internal order that is not always numeric or
+alphabetical: the integer `10` comes before `9`. The order is the same
+on every run.
 
 ### Allowed lateness
 

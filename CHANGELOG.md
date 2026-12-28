@@ -4,6 +4,117 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — totals by part of a correlation key, and grand totals with one
+
+An Aggregate that groups by only some fields of a `correlation_key` of several
+stopped every run, with E314 or an "internal plan mismatch". So did one with no
+`group_by` in any pipeline with a `correlation_key`, unless it had
+`strategy: hash`. Both now write what a run over only the accepted records
+writes.
+
+An Aggregate with no `group_by` and `strategy: hash` wrote no row when a
+`correlation_key` was set and no record was left. It now writes its one row, with
+`count(*)` = 0, as it does without a key.
+
+### Fixed — a window reads only the rows of its Transform's input
+
+**Breaking:** the output of a pipeline with a window behind a Route branch
+changes, and so can that of one with a window directly behind a Source with a
+`correlation_key`. `$window.sum(x)` in a Transform reading `split.low` also counted the
+rows the Route sent to its other branches, and `row_number()`, `lag()` and
+`cumulative_sum()` read another row's place. The run gave no error. Every
+`$window` function now covers the rows of the branch the Transform reads, for an
+`exclusive` and an `inclusive` Route, also inside a composition
+([#1475](https://github.com/rustpunk/clinker/issues/1475)).
+
+A window behind a Cull, on the kept or the removed rows, stopped every run with
+an internal error and now works. A window directly behind a Source with a
+`correlation_key`, in a pipeline with an Aggregate that groups by other fields,
+could give a row another row's `row_number()` or `lag()`; it now finds its own.
+`--explain` names the branch a window index is built from, as in
+`Root: node(1).low`.
+
+Windows on several branches of an `inclusive` Route, or before a Route and behind
+one of its branches, each keep their own rows in memory, where they shared one
+set. Such a pipeline can need a higher `memory.limit` and stops with E310 below
+it.
+
+### Fixed — a window can read a Reshape or an Envelope
+
+A Transform with an `analytic_window` that read a Reshape or an Envelope stopped
+every run with an internal error about `window_index`. It now computes its
+window over the rows that step wrote
+([#1473](https://github.com/rustpunk/clinker/issues/1473)).
+
+### Fixed — an Aggregate accepts every input order it is planned to stream
+
+An Aggregate whose Source declares a descending `sort_order`, or one that lists
+the `group_by` fields in another order, is planned as a streaming Aggregate, and
+then failed on input sorted exactly as declared. It now checks its input against
+the declared fields, directions and null placement
+([#1466](https://github.com/rustpunk/clinker/issues/1466)). It writes its groups
+in that order, which the Aggregate page now states. The error for input that
+really is out of order names the declared order and the fields and values of the
+two rows; it showed encoded key bytes.
+
+### Fixed — `distinct` in a Combine is refused before the run
+
+A `distinct` or `distinct by` statement in a Combine's `cxl:` aborted the
+process with exit code 134 at the first match, whichever join strategy ran. The
+pipeline is now refused at compile time, by `run` and `--explain`, with a
+message that shows the Transform to add after the Combine. This includes a
+pipeline that ran because none of its rows got as far as the `distinct`.
+
+### Added — a program running Clinker can follow each step
+
+`PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
+step starts and whether it finished, failed or was stopped, so a step the run
+never reached can be told apart from one that handed on no rows. It is also shown
+the records each step inside a composition hands on, one Route branch at a time,
+with the names of the calls around it. Runs from the command line are unchanged.
+
+### Fixed — a composition hands on its output
+
+An inequality join as the last step of a composition stopped the run once its
+rows went to disk. The run now finishes with the same rows as in memory.
+
+A step that is the output of a composition and that another step inside it reads
+too stopped every run. Both now get its rows.
+
+A Cull may be the output too, which also stopped every run: `out: keep` hands on
+the rows it keeps and `out: keep.gone` the ones it removes, where `gone` is its
+`removed_to`.
+
+### Fixed — lost and wrong rows behind an Aggregate with a `correlation_key`
+
+A pipeline whose source declares a `correlation_key` could finish with exit 0
+and wrong rows when a Cull or a Reshape followed an Aggregate. The Cull did not
+get the columns that only its rules read, so it dropped every group. The Reshape
+did not change the rows its `when` names. This happened inside a composition,
+behind the call of one, and also without a composition when the Sink left out
+the column in question. Both steps now get all the columns. **Check the output
+of such pipelines:** earlier runs gave no error.
+
+Other steps behind such an Aggregate stopped with `E314` or found no rows for the
+same reason: a Route, a Combine whose `where` reads a column it does not emit
+(written in the pipeline too), or a Sink reading the call. They now run. An
+Aggregate followed only by Transforms still stops with `E314` when the Sink
+leaves out a column that passes through them, in a composition or not; name that
+column in the Transform's `cxl`, for example `emit least = least`.
+
+### Changed — rejected rows name the composition call
+
+**Breaking:** for a Transform or Combine inside a composition, `_cxl_dlq_stage`
+now starts with the name of the call, as in `transform:enrich.parse`. It was
+`transform:parse`, which was the same for every call of the composition.
+
+### Fixed — a workspace can hold thousands of channels
+
+A catalog now holds up to 65,536 entries. The limit was 1,024 over all kinds,
+and every channel is an entry, so a workspace with more tenants than that could
+not run any pipeline. A run opens the channel files of its own channel and of the
+groups, whatever the number of the others.
+
 ### Fixed — a composition call writes what its nodes written in the pipeline would write
 
 **Breaking:** a composition node that uses a column its input port does not
@@ -27,11 +138,9 @@ now writes only the columns the node behind the composition's first output
 port emits, as it does after the same nodes written inline; before, it wrote
 every column the call passed on. Some shapes are still not equivalent: a call
 carries only the rows of its composition's first output port, so a composition
-whose output reads a Route, one with several output ports, and a Cull's
-`removed_to` rows differ from the same nodes inline
-([#1315](https://github.com/rustpunk/clinker/issues/1315)); and an Aggregate
-inside a composition fed by a source that declares a `correlation_key` stops
-with `E314` where the inline Aggregate runs. Columns the port does not declare pass through the composition in the
+whose output reads a Route and one with several output ports differ from the
+same nodes inline
+([#1315](https://github.com/rustpunk/clinker/issues/1315)). Columns the port does not declare pass through the composition in the
 caller's position, so a call fed by a Transform that adds a column runs and
 writes that column.
 

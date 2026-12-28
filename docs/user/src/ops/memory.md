@@ -151,7 +151,7 @@ Only the pausing policies (`pause`, `both`) use this watermark; under `spill` no
 
 ## Streaming batch size (`batch_size`)
 
-`pipeline.batch_size` sets how many events (records plus document-boundary punctuations) a streaming-eligible stage hands off to its downstream consumer at a time over a back-pressured channel. For a fused stage (Source → Transform → Sink, Merge.interleave of Sources) it bounds the in-flight working set to one batch rather than the whole stage, because the stage pulls records off a live upstream channel without ever building a full result. The other streaming stages build their full result first and stream it in batches; there the knob sizes only the inter-stage slice, not the producer's footprint. The knob is optional; omit it to use the built-in default of 2048 events. See [Streaming vs. Blocking Stages](streaming-vs-blocking.md) for the distinction.
+`pipeline.batch_size` sets how many events (records plus document-boundary punctuations) a streaming-eligible stage hands off to its downstream consumer at a time over a back-pressured channel. For a Source handing its records straight to a Sink, Aggregate or hash Combine, and for a fused stage (Source → Transform → Sink, Merge.interleave of Sources), it bounds the in-flight working set to one batch rather than the whole stage, because the stage pulls records off a live upstream channel without ever building a full result. The other streaming stages build their full result first and stream it in batches; there the knob sizes only the inter-stage slice, not the producer's footprint. The knob is optional; omit it to use the built-in default of 2048 events. See [Streaming vs. Blocking Stages](streaming-vs-blocking.md) for the distinction.
 
 ```yaml
 pipeline:
@@ -208,11 +208,15 @@ run before it produces a large DLQ, set a breaker: `dlq.max_rate` and
 [Bounding how much can dead-letter](../pipelines/error-handling.md#bounding-how-much-can-dead-letter)
 and [How the DLQ columns are chosen](../pipelines/error-handling.md#how-the-dlq-columns-are-chosen).
 
-Some failures are held in memory, uncharged, until the stage that found them
-finishes, and are written then: `join_values` collisions at a Sink that writes
-on its own thread, Aggregate `add_record` failures found on the Aggregate's
-input thread, and Combine output-row failures found on the Combine's driver
-thread or inside a grace-hash, sort-merge or IEJoin join. Records a correlation key
+Some failures are held until the stage that found them finishes, and are
+written then: `join_values` collisions at a Sink that writes on its own thread,
+Aggregate `add_record` failures found on the Aggregate's input thread, and
+Combine output-row failures found on the Combine's driver thread. They are
+charged to the memory budget and move to the spill directory past 16 MiB, or
+sooner when memory is short, where they count toward
+`storage.spill.disk_cap_bytes` (E320). A Combine holds its driver rows and
+build rows apart, each with that bound. Output-row failures found inside a
+grace-hash, sort-merge or IEJoin join stay in memory, uncharged. Records a correlation key
 holds until their group is decided are that feature's own state, not DLQ
 output.
 

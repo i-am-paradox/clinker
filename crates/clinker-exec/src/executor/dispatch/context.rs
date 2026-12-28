@@ -349,10 +349,7 @@ pub(crate) struct ExecutorContext<'a> {
     /// concurrently with consumption, bounded by channel capacity so
     /// back-pressure flows end-to-end. A missing entry at the Source arm
     /// surfaces as a defense-in-depth Internal error.
-    pub(crate) source_records: HashMap<
-        String,
-        crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
-    >,
+    pub(crate) source_records: HashMap<String, crate::executor::source_stream::SourceReceiver>,
     /// Arbitrator registration for each declared Source's ingest-channel
     /// consumer, keyed by Source node name in lockstep with
     /// [`Self::source_records`]. Ownership follows the receiver: the arm
@@ -488,6 +485,8 @@ pub(crate) struct ExecutorContext<'a> {
     /// for one. Write-only from here: the executor publishes and never reads
     /// back, so a sampled value can never reach a decision.
     pub(crate) progress: Option<crate::progress::RunProgress>,
+    /// What the run tells its observer about each step.
+    pub(crate) steps: crate::executor::step_observer::StepReports,
     /// Decoded source attempts and their declared-type-error subset.
     pub(crate) type_error_population: TypeErrorPopulation,
     /// Ordered physical-file populations already applied. A covered attempt
@@ -529,11 +528,11 @@ pub(crate) struct ExecutorContext<'a> {
     /// drops and rendered once at the end of the run as W367 advisories. Shared
     /// with the streaming writer threads.
     pub(crate) truncation_ledger: crate::executor::truncation_report::TruncationLedger,
-    pub(crate) ok_source_rows: HashSet<crate::executor::stream_event::SourceRowId>,
+    pub(crate) ok_source_rows: crate::executor::source_rows::SourceRowSet,
     /// Successful writes keyed by both the source row and the stable terminal
     /// Sink node. This preserves fan-out evidence without changing
     /// `ok_count`, which remains deduplicated by `ok_source_rows`.
-    pub(crate) ok_deliveries: HashSet<crate::executor::stream_event::OutputDeliveryId>,
+    pub(crate) ok_deliveries: crate::executor::source_rows::OutputDeliverySet,
     pub(crate) records_emitted: u64,
     pub(crate) transform_timer: stage_metrics::CumulativeTimer,
     pub(crate) route_timer: stage_metrics::CumulativeTimer,
@@ -1058,6 +1057,28 @@ impl<'a> ExecutorContext<'a> {
         self.current_body_node_input_refs.is_none() && self.fused_transforms.contains(&node_idx)
     }
 
+    /// True when the Source `name` is read inside the turn of the one step
+    /// that reads it, so its own turn does nothing.
+    pub(crate) fn source_is_read_by_its_reader(&self, name: &str) -> bool {
+        self.fused_sources.contains(name)
+    }
+
+    /// True when the turn of `node_idx` does nothing now: the commit pass runs
+    /// the step, or the step it streams into runs it inside its own turn. The
+    /// streaming edges are keyed by top-level index, which a body's can equal.
+    pub(crate) fn runs_outside_its_turn(
+        &self,
+        current_dag: &ExecutionPlanDag,
+        node_idx: NodeIndex,
+    ) -> bool {
+        (!self.in_deferred_dispatch && current_dag.is_deferred_consumer(node_idx))
+            || (self.current_body_node_input_refs.is_none()
+                && (self
+                    .streaming_aggregate_ingest_edges
+                    .contains_key(&node_idx)
+                    || self.streaming_combine_probe_edges.contains_key(&node_idx)))
+    }
+
     /// Take the streaming-Output sender installed under `node_idx`, but
     /// only for a top-level producer. Returns `None` inside a composition
     /// body even when the index happens to match.
@@ -1107,7 +1128,7 @@ impl<'a> ExecutorContext<'a> {
         producer_name: &str,
         reader_name: &str,
     ) -> Result<crate::executor::stream_hop::StreamingIngestHop, PipelineError> {
-        let (tx, rx) = crossbeam_channel::bounded::<crate::executor::stream_hop::HopMessage>(256);
+        let (tx, rx) = crate::executor::stream_hop::hop_channel();
         let charge_handle = crate::pipeline::memory::ConsumerHandle::new();
         let charge_consumer_id = self.memory_budget.register_node_consumer(
             Arc::new(crate::executor::node_buffer::NodeBufferConsumer::new(
@@ -1228,6 +1249,7 @@ impl<'a> ExecutorContext<'a> {
         }
         self.source_count_per_source
             .insert(Arc::clone(source_name), Some(count));
+        crate::executor::step_observer::source_ended(self, source_name);
         // Plane B: the exact post-read row count supersedes the Plane A
         // byte-derived estimate for this source in the statistics catalog,
         // so a downstream node sizing against it works off the measured

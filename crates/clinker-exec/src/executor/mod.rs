@@ -20,6 +20,7 @@ pub(crate) mod document_dlq;
 pub(crate) mod envelope;
 pub(crate) mod envelope_dispatch;
 pub(crate) mod extent_log;
+pub(crate) mod held_dead_letters;
 pub(crate) mod held_failure;
 mod ingest;
 pub(crate) mod invariant;
@@ -37,8 +38,10 @@ pub(crate) mod sink_dispatch;
 pub(crate) mod sort_dispatch;
 pub(crate) mod source_activation;
 pub(crate) mod source_dispatch;
+mod source_rows;
 pub mod source_stream;
 pub mod spill_purge;
+pub(crate) mod step_observer;
 pub mod storage_validate;
 pub(crate) mod stream_event;
 pub(crate) mod stream_hop;
@@ -48,6 +51,7 @@ pub(crate) mod time_window;
 pub(crate) mod transform;
 pub(crate) mod transform_dispatch;
 pub(crate) mod truncation_report;
+mod undelivered_rows;
 mod util;
 pub(crate) mod watermark;
 pub(crate) mod window_runtime;
@@ -80,6 +84,7 @@ pub use params::{
 pub use registry::WriterRegistry;
 pub(crate) use registry::build_format_writer;
 pub(crate) use route::CompiledRoute;
+pub use step_observer::{Step, StepEmit, StepObserver, StepState};
 pub use storage_validate::{
     CapHeadroomWarning, FreeSpaceWarning, ResolvedStorage, StorageValidationError,
     validate_storage_config,
@@ -92,8 +97,8 @@ pub(crate) use transform::{
 };
 use util::scheduled_pass_order;
 pub(crate) use util::{
-    build_arbitrator_from_config, copy_build_ck_columns, format_group_key, giant_group_error,
-    operator_memory_limit, record_with_emitted_fields, widen_record_to_schema,
+    EmittedLayout, build_arbitrator_from_config, copy_build_ck_columns, format_group_key,
+    giant_group_error, operator_memory_limit, widen_record_to_schema,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -285,10 +290,7 @@ struct DagExecResources {
     source_activation: Option<source_activation::SourceActivationController>,
     /// One live crossbeam `Receiver` per declared Source, drained by
     /// the Source dispatch arm.
-    source_records: HashMap<
-        String,
-        crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
-    >,
+    source_records: HashMap<String, crate::executor::source_stream::SourceReceiver>,
     /// Arbitrator registration for each declared Source's ingest-channel
     /// consumer, keyed by Source node name in lockstep with
     /// `source_records`. The dispatch arm that takes a source's receiver
@@ -1024,10 +1026,8 @@ impl PipelineExecutor {
         // receivers have drained.
         let reader_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::ReaderInit);
         let counters = PipelineCounters::default();
-        let mut source_records: HashMap<
-            String,
-            crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
-        > = HashMap::new();
+        let mut source_records: HashMap<String, crate::executor::source_stream::SourceReceiver> =
+            HashMap::new();
         let mut watermarks = crate::executor::watermark::PerSourceWatermarks::new();
         let mut ingest_handles: Vec<ingest::SourceWorker> =
             Vec::with_capacity(source_configs.len());
@@ -1203,7 +1203,9 @@ impl PipelineExecutor {
                         stream.set_kernel_pool(Arc::clone(&kernel_pool));
                         (stream, rx)
                     }
-                    None => crate::executor::source_stream::SourceIngestChannel::new(
+                    None => crate::executor::source_stream::SourceIngestChannel::for_source(
+                        src_cfg,
+                        &source_input,
                         crate::executor::source_stream::SourceIngestChannel::DEFAULT_CAPACITY,
                         source_consumer_handle.clone(),
                         source_id,
@@ -1856,6 +1858,17 @@ impl PipelineExecutor {
                 Arc<crate::pipeline::memory::ConsumerHandle>,
             ),
         > = HashMap::new();
+        let batch_size = config
+            .pipeline
+            .batch_size
+            .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
+        let dead_letter_run = held_dead_letters::HeldRowsRun {
+            arbitrator: Arc::clone(&memory_budget),
+            resources: allocation_resources.clone(),
+            spill_root_path: Arc::clone(&spill_root_path),
+            spill_compress: params.spill_compress,
+            batch_size,
+        };
         for spec in streaming_specs {
             let raw_writer = writers
                 .single
@@ -1867,8 +1880,7 @@ impl PipelineExecutor {
             // on the slow-writer / fast-merge end of the back-pressure
             // curve. Mirrors the Source ingest channel sizing (issue
             // #67) — the same bound paces both ends of the pipeline.
-            let (tx, rx) =
-                crossbeam_channel::bounded::<crate::executor::stream_hop::HopMessage>(256);
+            let (tx, rx) = crate::executor::stream_hop::hop_channel();
             let producer_idx = spec.producer_idx;
             let output_idx = spec.output_idx;
             let output_name = spec.output_name.clone();
@@ -1907,6 +1919,13 @@ impl PipelineExecutor {
                 allocation_resources: allocation_resources.clone(),
                 truncation_ledger: truncation_ledger.clone(),
                 failure_stop: failure_stop.clone(),
+                dead_letters: held_dead_letters::HeldDeadLetters::new(
+                    &output_name,
+                    clinker_core_types::dlq::DlqErrorCategory::MultiValueJoinCollision,
+                    DlqEntry::stage_output(&output_name),
+                    Arc::clone(&charge_handle),
+                    dead_letter_run.clone(),
+                ),
             };
             let writer_node = output_name.clone();
             let writer_end_name = output_name.clone();
@@ -1961,10 +1980,6 @@ impl PipelineExecutor {
             streaming_charge_consumers.insert(producer_idx, (charge_consumer_id, charge_handle));
         }
 
-        let batch_size = config
-            .pipeline
-            .batch_size
-            .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
         let parked_generations = std::rc::Rc::new(std::cell::RefCell::new(
             parked_generations::ParkedGenerations::new(
                 Arc::clone(&memory_budget),
@@ -2022,6 +2037,7 @@ impl PipelineExecutor {
             total_per_source,
             records_pending_publish: 0,
             progress: params.progress.clone(),
+            steps: step_observer::StepReports::new(params.step_observer.clone()),
             type_error_population: dispatch::TypeErrorPopulation::default(),
             applied_attempt_populations: HashSet::new(),
             rollback_cursors: HashMap::new(),
@@ -2029,8 +2045,8 @@ impl PipelineExecutor {
             output_errors: Vec::new(),
             mapping_probes: BTreeMap::new(),
             truncation_ledger: truncation_ledger.clone(),
-            ok_source_rows: HashSet::new(),
-            ok_deliveries: HashSet::new(),
+            ok_source_rows: source_rows::SourceRowSet::default(),
+            ok_deliveries: source_rows::OutputDeliverySet::default(),
             records_emitted: 0,
             transform_timer: stage_metrics::CumulativeTimer::new(),
             route_timer: stage_metrics::CumulativeTimer::new(),
@@ -2230,6 +2246,7 @@ impl PipelineExecutor {
             let outcome = sink.join_into(&mut ctx);
             failures.extend(turns, &outcome.sink, outcome.errors);
         }
+        step_observer::end_walk(&mut ctx);
 
         // Every streaming writer has joined, so its discharge is
         // complete and no more batches will charge these slots.
@@ -2676,6 +2693,14 @@ fn settle_streaming_sink(
     let own_failure = errors
         .iter()
         .position(|error| !preparation::is_explicit_cancellation(error));
+    let finished =
+        errors.is_empty() && result.is_ok() && input_end == Some(stream_hop::HopVerdict::Ended);
+    let state = match own_failure {
+        Some(_) => StepState::Failed,
+        None if finished => StepState::Finished,
+        None => StepState::Stopped,
+    };
+    step_observer::end(ctx, &sink, state);
     match (own_failure, input_end) {
         (Some(at), _) => {
             let stops_walk = match &result {

@@ -75,8 +75,9 @@ use petgraph::visit::EdgeRef;
 
 use crate::executor::dispatch::{
     ExecutorContext, NodeBufferKey, admit_node_buffer, admit_node_buffer_with_readers,
-    crosses_into_deferred_consumer, node_buffer_spill_allowed, park_cross_region,
-    require_single_input_node_buffer_slot, source_file_arc_of, source_name_arc_of,
+    crosses_into_deferred_consumer, finalize_port_rooted_windows, node_buffer_spill_allowed,
+    park_cross_region, require_single_input_node_buffer_slot, source_file_arc_of,
+    source_name_arc_of,
 };
 use crate::executor::giant_group_error;
 use crate::executor::node_buffer::{
@@ -687,6 +688,10 @@ fn emit_ports(
     let removed_port = config.removed_to.as_str();
     let is_removed_port = |port: Option<&str>| matches!(port, Some(p) if p == removed_port);
 
+    let node = &current_dag.graph[node_idx];
+    crate::executor::step_observer::report(ctx, node, None, &kept);
+    crate::executor::step_observer::report(ctx, node, Some(removed_port), &removed);
+
     // Predecessor-slot readers (Merge / Combine) drain by incoming edge, so one
     // slot per distinct producer output port lands in this Cull's own slot
     // keyed `(node_idx, Some(port))`. Materialize each port's set once (multiple
@@ -706,6 +711,21 @@ fn emit_ports(
             )
         })
         .collect();
+
+    // A window behind a port reads that port's rows only.
+    let mut indexed: Vec<Option<&str>> = Vec::new();
+    for (_, port, _) in &outgoing {
+        let port = port.as_deref();
+        if !indexed.contains(&port) {
+            indexed.push(port);
+            let records = if is_removed_port(port) {
+                &removed
+            } else {
+                &kept
+            };
+            finalize_port_rooted_windows(ctx, current_dag, node_idx, port, records)?;
+        }
+    }
 
     let mut kept_connected = false;
     let mut removed_connected = false;
@@ -743,6 +763,20 @@ fn emit_ports(
                 node_buffer_spill_allowed(current_dag, succ),
                 1,
             )?;
+        }
+    }
+    // A composition whose output this is reads it like a predecessor-slot
+    // reader. A port with neither name has no rows.
+    if let Some(port) = ctx.planned_node_buffer_readers.harvested_port(node_idx)
+        && (port.is_none() || is_removed_port(port.as_deref()))
+    {
+        if port.is_some() {
+            removed_connected = true;
+        } else {
+            kept_connected = true;
+        }
+        if !pred_ports.contains(&port) {
+            pred_ports.push(port);
         }
     }
     let emitted = (if kept_connected { kept.len() } else { 0 }

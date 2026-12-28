@@ -39,6 +39,13 @@ over part of a file, and the run publishes nothing. When a Source reads several
 files, a failure in a later file leaves nothing finished on the earlier files
 either. Fix or remove the input the error names, then run again.
 
+When a run has two such problems, for example a value a Source cannot read and
+a division by zero in a later step, it reports the one it reaches first. A step
+that [reads its Source directly](../ops/streaming-vs-blocking.md#which-stages-stream)
+works on rows while the rest are still being read, so its own error can come
+first, with that error's exit code. Fix the reported problem and run again to see
+whether another remains.
+
 CSV, JSON and XML resource failures are also fatal under either strategy. Memory or disk
 admission refusal, allocation failure, descriptor exhaustion and temporary-storage
 failure are not bad-record errors, so `continue` cannot turn them into successful
@@ -226,16 +233,18 @@ DLQ files use does not grow with the number of failures.
   no DLQ file.
 - The failures that are counted but have no destination (see `path` above)
   are never formatted or written.
-- Three kinds of dead letter are held in memory until the stage that found
-  them finishes, and written then:
+- Three kinds of dead letter are held until the stage that found them
+  finishes, and written then:
   - a `join_values` collision at a Sink that writes on its own thread;
   - an Aggregate `add_record` failure found while the Aggregate reads its
     input on its own thread;
   - a Combine output-row failure found while the Combine streams its driver
     on its own thread, or inside a grace-hash, sort-merge or IEJoin join.
 
-  A Sink that writes on its own thread stops the run with an internal error
-  once 65,536 collisions are waiting this way.
+  They are charged to the memory budget and move to the spill directory past
+  16 MiB (a Combine holds up to 16 MiB each of driver rows and build rows), or
+  sooner when memory is short. Failures found inside a grace-hash, sort-merge
+  or IEJoin join are the exception: they stay in memory.
 - Under a [correlation key](#correlation-key) or
   [`dlq_granularity: document`](#document-level-dlq), records are held until
   their group or document is decided. That is those features' own state,
@@ -349,7 +358,7 @@ Every DLQ record includes these metadata columns:
 | `_cxl_dlq_source_row` | 1-based row number in the source file |
 | `_cxl_dlq_triggering_field` | The field whose evaluation failed, when the failure names one; empty for collateral rejections |
 | `_cxl_dlq_triggering_value` | The value the failure reported, when it carries one (for example the text that failed to convert) |
-| `_cxl_dlq_stage` | Name of the transform or aggregate node where the error occurred |
+| `_cxl_dlq_stage` | Name of the transform or aggregate node where the error occurred. Inside a composition, the name of the call comes first, as in `transform:enrich.parse` |
 | `_cxl_dlq_route` | Route branch name (if the error occurred after routing) |
 | `_cxl_dlq_trigger` | `true` when the row's own failure dead-lettered it; `false` when another row's failure took it along (a `correlated` or `document_rejected` row, or a Combine build row) |
 | `_cxl_dlq_source_record` | One of the record columns rather than a metadata column: present in any file a Source rejection can reach under `strategy: continue`, and filled only for a record-grained E345 rejection. Contains the fixed-width line text or a JSON array of decoded CSV cells, preserving the physical row without assigning it a declared record shape. |

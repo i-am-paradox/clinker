@@ -23,19 +23,11 @@ use clinker_plan::config::{ErrorStrategy, PipelineConfig, SinkConfig};
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::execution::certify_streaming_edge;
 
+use super::held_dead_letters::HeldDeadLetters;
 use super::sink_dispatch::OrderedWriterBoundary;
 use super::stream_event::{OutputDeliveryId, Punctuation, StreamEvent};
 use super::structured_output_guard::StructuredOutputDocumentGuard;
-use super::{DlqEntry, WriterRegistry, build_format_writer, dispatch, stage_metrics};
-
-/// Hard cap on the number of `join_values` collision DLQ entries a streaming
-/// Output thread buffers before draining them at thread-join. The thread has no
-/// live `ctx`, so it cannot enforce the run-scoped DLQ rate ceiling itself; this
-/// input-independent cap keeps the bounded-memory contract on the streaming path
-/// — a stream that collides past it aborts loudly rather than holding a cloned
-/// record per collision. Generous, so a normal continue-with-DLQ run never trips
-/// it; the authoritative rate check still runs at join for what did accumulate.
-const STREAMING_DLQ_BUFFER_CAP: u64 = 65_536;
+use super::{WriterRegistry, build_format_writer, dispatch, stage_metrics};
 
 /// Identify fused producer → single `Sink` chains eligible for
 /// streaming writes and build a [`StreamingSinkSpec`] for each.
@@ -205,16 +197,16 @@ pub(crate) struct StreamingSinkSpec {
 pub(crate) struct StreamingOutputTaskOutput {
     pub(crate) records_written: u64,
     pub(crate) records_emitted: u64,
-    pub(crate) seen_row_nums: HashSet<crate::executor::stream_event::SourceRowId>,
-    pub(crate) seen_deliveries: HashSet<OutputDeliveryId>,
+    pub(crate) seen_row_nums: super::source_rows::SourceRowSet,
+    pub(crate) seen_deliveries: super::source_rows::OutputDeliverySet,
     pub(crate) write_timer: stage_metrics::CumulativeTimer,
     pub(crate) projection_timer: stage_metrics::CumulativeTimer,
     pub(crate) errors: Vec<PipelineError>,
     pub(crate) stage_metrics: Vec<stage_metrics::StageMetrics>,
     /// Collision DLQ entries gathered on the streaming thread (which has no
-    /// live `ctx`), drained through `push_dlq` in [`Self::fold_into`] once the
-    /// thread is joined and the dispatcher's `ctx` is available again.
-    pub(crate) dlq_pending: Vec<DlqEntry>,
+    /// live `ctx`), written in [`Self::fold_into`] once the thread is joined
+    /// and the dispatcher's `ctx` is available again.
+    pub(crate) dlq_pending: HeldDeadLetters,
     /// This Output's `mapping:` resolution evidence, accumulated on the
     /// streaming thread and merged into the run-wide map in [`Self::fold_into`].
     /// Merged rather than replaced: an Output can also receive records through
@@ -236,6 +228,19 @@ pub(crate) struct StreamingOutputTaskOutput {
 }
 
 impl StreamingOutputTaskOutput {
+    /// Count one row `consumer` delivered.
+    fn count(
+        &mut self,
+        row: crate::executor::stream_event::SourceRowId,
+        consumer: clinker_plan::plan::PlanNodeId,
+    ) {
+        self.records_written += 1;
+        self.records_emitted += 1;
+        self.seen_row_nums.insert(row);
+        self.seen_deliveries
+            .insert(OutputDeliveryId::new(row, consumer));
+    }
+
     /// Fold the thread-local counters / timers / errors / stage metrics
     /// back into the dispatcher's [`dispatch::ExecutorContext`] after
     /// `JoinHandle::join`. Mirrors the buffered Output arm's inline
@@ -244,28 +249,19 @@ impl StreamingOutputTaskOutput {
     /// counts every write, and the per-task timers accumulate via
     /// [`stage_metrics::CumulativeTimer::add`].
     pub(super) fn fold_into(self, ctx: &mut dispatch::ExecutorContext<'_>) {
-        let mut newly_ok: u64 = 0;
-        for rn in self.seen_row_nums {
-            if ctx.ok_source_rows.insert(rn) {
-                newly_ok += 1;
-            }
-        }
-        ctx.ok_deliveries.extend(self.seen_deliveries);
-        ctx.counters.ok_count += newly_ok;
+        ctx.counters.ok_count += ctx.ok_source_rows.absorb(self.seen_row_nums);
+        ctx.ok_deliveries.absorb(self.seen_deliveries);
         ctx.counters.records_written += self.records_written;
         ctx.records_emitted += self.records_emitted;
         ctx.write_timer.add(self.write_timer);
         ctx.projection_timer.add(self.projection_timer);
         ctx.output_errors.extend(self.errors);
-        // Drain the collision DLQ entries gathered on the thread. `push_dlq`
+        // Write the collision DLQ entries gathered on the thread. `push_dlq`
         // enforces the DLQ rate ceiling (E315/E316); a breach is itself a fatal
         // run error, so it lands in `output_errors` (aborting at run end)
         // rather than changing this fold's signature.
-        for entry in self.dlq_pending {
-            if let Err(e) = dispatch::push_dlq(ctx, entry) {
-                ctx.output_errors.push(e);
-                break;
-            }
+        if let Err(e) = self.dlq_pending.write(ctx) {
+            ctx.output_errors.push(e);
         }
         for sm in self.stage_metrics {
             ctx.collector.record(sm);
@@ -369,6 +365,19 @@ pub(super) trait StreamingConsumer {
     /// producer's whole output. Called at most once, and never when the
     /// channel closed without End or after an `on_record` `Break`.
     fn on_close(&mut self);
+
+    /// The producer has sent nothing for a while. A consumer that gathers
+    /// writes delivers them here, so rows already taken do not wait on a slow
+    /// producer. `Break` is fatal, as for [`Self::on_record`].
+    fn on_idle(&mut self) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    /// The channel closed without End, so the rows taken are a prefix of the
+    /// producer's output. Nothing may be finished; a consumer that gathers
+    /// writes delivers them here, so a delivery that fails on an earlier row
+    /// is still reported before the producer's later failure.
+    fn on_incomplete(&mut self) {}
 }
 
 /// Drain a streaming consumer's bounded channel until its producer's End or
@@ -388,23 +397,36 @@ pub(super) trait StreamingConsumer {
 /// discarded row without finalizing the consumer, and returns `None`. On
 /// the producer's End it finishes the consumer and returns
 /// [`HopVerdict::Ended`]; on a channel that closes without End (the producer
-/// failed or was stopped) it returns [`HopVerdict::UpstreamIncomplete`] and
-/// finishes nothing. Every path preserves any unrelated reservation on the
+/// failed or was stopped) it calls [`StreamingConsumer::on_incomplete`],
+/// returns [`HopVerdict::UpstreamIncomplete`] and finishes nothing. Every path preserves any unrelated reservation on the
 /// shared counter; exact discharge is never replaced by a reset.
 ///
 /// [`HopVerdict::Ended`]: super::stream_hop::HopVerdict::Ended
 /// [`HopVerdict::UpstreamIncomplete`]: super::stream_hop::HopVerdict::UpstreamIncomplete
 pub(super) fn drain_streaming_channel<C: StreamingConsumer>(
-    rx: &super::stream_hop::HopReceiver,
+    rx: &mut super::stream_hop::HopReceiver,
     charge_handle: &Arc<crate::pipeline::memory::ConsumerHandle>,
     consumer: &mut C,
     resources: &clinker_record::owned_storage::AllocationResources,
     failure_stop: &crate::pipeline::shutdown::FailureStop,
 ) -> Option<super::stream_hop::HopVerdict> {
+    let abandon = |rx: &mut super::stream_hop::HopReceiver| {
+        // Trip run-wide failure stop BEFORE draining so upstream readers and
+        // producers stop promptly instead of reading to EOF. Keep draining the
+        // rest of the channel so the producer's bounded `send` cannot deadlock
+        // and every queued charge nets back to zero. The consumer is not
+        // finalized: its fatal error already abandoned its work.
+        failure_stop.trip();
+        super::stream_hop::discard_until_closed(rx, charge_handle, resources);
+    };
     let verdict = loop {
-        let event = match super::stream_hop::next_event(rx) {
-            ControlFlow::Continue(event) => event,
-            ControlFlow::Break(verdict) => break verdict,
+        let event = match super::stream_hop::next_event_or_idle(rx, || consumer.on_idle()) {
+            Some(ControlFlow::Continue(event)) => event,
+            Some(ControlFlow::Break(verdict)) => break verdict,
+            None => {
+                abandon(rx);
+                return None;
+            }
         };
         let (record, rn) = match event {
             StreamEvent::Record(r, rn) => (r, rn),
@@ -427,14 +449,7 @@ pub(super) fn drain_streaming_channel<C: StreamingConsumer>(
             &record, resources,
         ));
         if consumer.on_record(record, rn).is_break() {
-            // Trip run-wide failure stop BEFORE draining so upstream readers
-            // and producers stop promptly instead of reading to EOF. Keep
-            // draining the rest of the channel so the producer's bounded
-            // `send` cannot deadlock and every queued charge nets back to
-            // zero. The consumer is not finalized: a fatal `on_record`
-            // already abandoned its work.
-            failure_stop.trip();
-            super::stream_hop::discard_until_closed(rx, charge_handle, resources);
+            abandon(rx);
             return None;
         }
     };
@@ -443,8 +458,9 @@ pub(super) fn drain_streaming_channel<C: StreamingConsumer>(
     // consumer finish (flush a writer, emit a final group) without changing
     // unrelated reservations. A channel closed without End carries a prefix
     // of the output, and the consumer finishes nothing on it.
-    if verdict == super::stream_hop::HopVerdict::Ended {
-        consumer.on_close();
+    match verdict {
+        super::stream_hop::HopVerdict::Ended => consumer.on_close(),
+        super::stream_hop::HopVerdict::UpstreamIncomplete => consumer.on_incomplete(),
     }
     Some(verdict)
 }
@@ -469,6 +485,9 @@ struct SinkStreamConsumer {
     raw_writer_slot: Option<Box<dyn Write + Send>>,
     sink_byte_counter: Option<clinker_format::SharedByteCounter>,
     structured_guard: StructuredOutputDocumentGuard,
+    projection: crate::projection::ProjectionCache,
+    undelivered: super::undelivered_rows::UndeliveredRows,
+    shutdown_token: Option<crate::pipeline::shutdown::ShutdownToken>,
 }
 
 impl SinkStreamConsumer {
@@ -478,6 +497,7 @@ impl SinkStreamConsumer {
         sink_byte_counter: Option<clinker_format::SharedByteCounter>,
         writer_resources: clinker_format::preparation::WriterResources,
         truncation_ledger: super::truncation_report::TruncationLedger,
+        dlq_pending: HeldDeadLetters,
     ) -> Self {
         debug_assert!(spec.writer_boundary.is_incremental_streaming());
         let structured_guard = StructuredOutputDocumentGuard::new(&spec.out_cfg.format);
@@ -491,13 +511,13 @@ impl SinkStreamConsumer {
             out: StreamingOutputTaskOutput {
                 records_written: 0,
                 records_emitted: 0,
-                seen_row_nums: HashSet::new(),
-                seen_deliveries: HashSet::new(),
+                seen_row_nums: Default::default(),
+                seen_deliveries: Default::default(),
                 write_timer: stage_metrics::CumulativeTimer::new(),
                 projection_timer: stage_metrics::CumulativeTimer::new(),
                 errors: Vec::new(),
                 stage_metrics: Vec::new(),
-                dlq_pending: Vec::new(),
+                dlq_pending,
                 input_end: None,
                 mapping_probe,
                 output_name,
@@ -510,6 +530,32 @@ impl SinkStreamConsumer {
             raw_writer_slot: Some(raw_writer),
             sink_byte_counter,
             structured_guard,
+            projection: crate::projection::ProjectionCache::default(),
+            undelivered: Default::default(),
+            shutdown_token: None,
+        }
+    }
+}
+
+impl SinkStreamConsumer {
+    fn cancelled(&self) -> bool {
+        self.shutdown_token
+            .as_ref()
+            .is_some_and(|token| token.is_requested())
+    }
+
+    /// Deliver the bytes the writer has accepted and still gathers.
+    fn deliver_gathered(&mut self) -> ControlFlow<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let _guard = self.out.write_timer.guard();
+        match writer.flush_bytes() {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => {
+                self.out.errors.push(PipelineError::from(error));
+                ControlFlow::Break(())
+            }
         }
     }
 }
@@ -555,12 +601,15 @@ impl StreamingConsumer for SinkStreamConsumer {
                     &self.spec.out_cfg,
                     cxl_emit_names_opt,
                     &mut self.out.mapping_probe,
+                    &mut self.projection,
                 )
             } else {
-                crate::projection::project_output_from_record(
+                crate::projection::project_output_probed(
                     &record,
                     &self.spec.out_cfg,
                     cxl_emit_names_opt,
+                    None,
+                    &mut self.projection,
                 )
             }
         };
@@ -616,12 +665,11 @@ impl StreamingConsumer for SinkStreamConsumer {
                 if self.spec.out_cfg.mapping.is_some() {
                     self.out.mapping_probe.commit_staged_record();
                 }
-                self.out.records_written += 1;
-                self.out.records_emitted += 1;
-                self.out.seen_row_nums.insert(row_num);
-                self.out
-                    .seen_deliveries
-                    .insert(OutputDeliveryId::new(row_num, self.spec.consumer));
+                let (out, consumer) = (&mut self.out, self.spec.consumer);
+                self.undelivered
+                    .accept(row_num, self.writer.as_ref(), |row| {
+                        out.count(row, consumer)
+                    });
                 ControlFlow::Continue(())
             }
             Err(e) => {
@@ -641,27 +689,11 @@ impl StreamingConsumer for SinkStreamConsumer {
                         &e,
                     )
                 {
-                    self.out.dlq_pending.push(entry);
-                    // The authoritative DLQ rate ceiling (E315/E316) is enforced
-                    // at thread-join, where the run-scoped per-source totals live;
-                    // this thread cannot see them. A hard cap on the pending
-                    // buffer keeps the streaming path bounded-memory: a stream
-                    // that collides past the cap fails loud here rather than
-                    // buffering a cloned record per collision until it exhausts
-                    // memory. The cap is independent of input size, so it does not
-                    // scale with the stream.
-                    if self.out.dlq_pending.len() as u64 >= STREAMING_DLQ_BUFFER_CAP {
-                        self.out.errors.push(PipelineError::Internal {
-                            op: "streaming_sink",
-                            node: self.spec.output_name.clone(),
-                            detail: format!(
-                                "more than {STREAMING_DLQ_BUFFER_CAP} `join_values` collisions \
-                                 buffered on the streaming output path; lower the collision rate \
-                                 (a lossless `on_conflict: escape` / `encode_json`), set a DLQ \
-                                 `max_rate` to abort earlier, or route this stream to a buffered \
-                                 output",
-                            ),
-                        });
+                    // The DLQ rate ceiling (E315/E316) is enforced at
+                    // thread-join, where the run-scoped per-source totals
+                    // live; this thread cannot see them.
+                    if let Err(e) = self.out.dlq_pending.push(entry) {
+                        self.out.errors.push(e);
                         return ControlFlow::Break(());
                     }
                     return ControlFlow::Continue(());
@@ -702,6 +734,18 @@ impl StreamingConsumer for SinkStreamConsumer {
             }
         }
     }
+
+    fn on_idle(&mut self) -> ControlFlow<()> {
+        self.deliver_gathered()
+    }
+
+    fn on_incomplete(&mut self) {
+        // A cancelled run delivers nothing more, and counts what it already
+        // delivered.
+        if !self.cancelled() {
+            let _ = self.deliver_gathered();
+        }
+    }
 }
 
 /// Writer staging and allocation admission retain their distinct run lifetimes.
@@ -710,6 +754,8 @@ pub(super) struct StreamingSinkResources {
     pub(super) allocation_resources: clinker_record::owned_storage::AllocationResources,
     pub(super) truncation_ledger: super::truncation_report::TruncationLedger,
     pub(super) failure_stop: crate::pipeline::shutdown::FailureStop,
+    /// Where the Sink keeps the rows it cannot write until the walk joins it.
+    pub(super) dead_letters: HeldDeadLetters,
 }
 
 /// Streaming-output writer thread body — the `Sink` instantiation of the
@@ -719,7 +765,7 @@ pub(super) struct StreamingSinkResources {
 /// counters. See [`StreamingSinkSpec`] for the eligibility predicate and
 /// https://github.com/rustpunk/clinker/issues/72 for the rationale.
 pub(super) fn streaming_sink(
-    rx: super::stream_hop::HopReceiver,
+    mut rx: super::stream_hop::HopReceiver,
     raw_writer: Box<dyn Write + Send>,
     spec: StreamingSinkSpec,
     charge_handle: Arc<crate::pipeline::memory::ConsumerHandle>,
@@ -732,6 +778,7 @@ pub(super) fn streaming_sink(
         allocation_resources,
         truncation_ledger,
         failure_stop,
+        dead_letters,
     } = resources;
     let truncation_key = spec.out_cfg.name.clone();
     let truncations_before = truncation_ledger.truncated_cells(&truncation_key);
@@ -746,9 +793,11 @@ pub(super) fn streaming_sink(
         sink_byte_counter.clone(),
         writer_resources,
         truncation_ledger.clone(),
+        dead_letters,
     );
+    consumer.shutdown_token = shutdown_token.clone();
     let input_end = drain_streaming_channel(
-        &rx,
+        &mut rx,
         &charge_handle,
         &mut consumer,
         &allocation_resources,
@@ -760,7 +809,12 @@ pub(super) fn streaming_sink(
     // unflushed when the input closed without End or a record was fatal, so
     // an abandoned output never gets its closing framing. Dropping it now
     // settles its truncations before they are read.
-    drop(consumer.writer.take());
+    let writer = consumer.writer.take();
+    let (out, consumer_id) = (&mut consumer.out, consumer.spec.consumer);
+    consumer
+        .undelivered
+        .settle(writer.as_ref(), |row| out.count(row, consumer_id));
+    drop(writer);
     let errors = consumer
         .out
         .errors
@@ -808,7 +862,7 @@ mod tests {
     use super::*;
     use crate::executor::node_buffer::record_byte_cost;
     use crate::executor::stream_event::PunctuationKind;
-    use crate::executor::stream_hop::HopMessage;
+    use crate::executor::stream_hop::{HopMessage, HopReceiver};
     use crate::pipeline::memory::ConsumerHandle;
     use clinker_record::{Schema, Value, synthetic_document_context};
     #[cfg(test)]
@@ -827,7 +881,7 @@ mod tests {
             &self,
             event: StreamEvent,
         ) -> Result<(), crossbeam_channel::SendError<HopMessage>> {
-            self.send(HopMessage::Event(event))
+            self.send(HopMessage::Events(vec![event]))
         }
     }
 
@@ -986,7 +1040,7 @@ mod tests {
                 closed: false,
             };
             drain_streaming_channel(
-                &rx,
+                &mut HopReceiver::new(rx),
                 &charge,
                 &mut consumer,
                 &resources,
@@ -1029,7 +1083,7 @@ mod tests {
 
         let mut consumer = Recorder::new(None);
         drain_streaming_channel(
-            &rx,
+            &mut HopReceiver::new(rx),
             &charge,
             &mut consumer,
             clinker_format::preparation::MemoryOnlyResources::new(
@@ -1061,7 +1115,7 @@ mod tests {
         // drained so a bounded producer `send` could not deadlock.
         let mut consumer = Recorder::new(Some(1));
         drain_streaming_channel(
-            &rx,
+            &mut HopReceiver::new(rx.clone()),
             &charge,
             &mut consumer,
             clinker_format::preparation::MemoryOnlyResources::new(
@@ -1105,7 +1159,7 @@ mod tests {
 
         let mut consumer = Recorder::new(None);
         drain_streaming_channel(
-            &rx,
+            &mut HopReceiver::new(rx),
             &charge,
             &mut consumer,
             clinker_format::preparation::MemoryOnlyResources::new(
@@ -1142,7 +1196,7 @@ mod tests {
 
         let mut consumer = Recorder::new(None);
         let input_end = drain_streaming_channel(
-            &rx,
+            &mut HopReceiver::new(rx),
             &charge,
             &mut consumer,
             clinker_format::preparation::MemoryOnlyResources::new(
@@ -1182,7 +1236,7 @@ mod tests {
 
         let mut consumer = Recorder::new(None);
         let input_end = drain_streaming_channel(
-            &rx,
+            &mut HopReceiver::new(rx),
             &charge,
             &mut consumer,
             clinker_format::preparation::MemoryOnlyResources::new(
